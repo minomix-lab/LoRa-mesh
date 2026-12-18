@@ -2,7 +2,9 @@
 #include <string.h>
 #include "check.h"
 
+#include "config.h"
 #include "packet.h"
+#include "platform.h"
 
 using namespace loramesh;
 
@@ -186,6 +188,28 @@ void test_data_packet_limit_255() {
     TEST_ASSERT_EQUAL(3, sum.sensors);
 }
 
+// Настройки радио по умолчанию не нарушают закон и совпадают с заметкой
+// «Параметры библиотеки» (заодно проверяется, что config.h и platform.h
+// собираются без Arduino).
+void test_config_defaults_legal() {
+    Config c;
+    // Весь канал шириной 125 кГц лежит в полосе 868,7-869,2 МГц.
+    TEST_ASSERT_TRUE(c.frequencyMHz - c.bandwidthKHz / 2000 >= 868.7f);
+    TEST_ASSERT_TRUE(c.frequencyMHz + c.bandwidthKHz / 2000 <= 869.2f);
+    TEST_ASSERT_TRUE(c.txPowerDbm <= 14);  // 25 мВт
+    TEST_ASSERT_TRUE(c.airtimePercent <= 10);
+    TEST_ASSERT_EQUAL(7, c.spreadingFactor);
+    TEST_ASSERT_EQUAL(5 * 60000UL, c.sendPeriodMs);  // T_отпр
+    TEST_ASSERT_EQUAL(64, Config::dedupSize);        // N_пам
+    TEST_ASSERT_TRUE(c.leafCad);
+    TEST_ASSERT_EQUAL(0, c.suppressCopies);
+    TEST_ASSERT_TRUE(c.keepWithoutGateway);
+    // Выводы T3S3 SX1262 - как в описании платы.
+    TEST_ASSERT_EQUAL(7, kPinsT3S3.cs);
+    TEST_ASSERT_EQUAL(33, kPinsT3S3.dio1);
+    TEST_ASSERT_EQUAL(34, kPinsT3S3.busy);
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_header_roundtrip);
@@ -196,5 +220,6 @@ int main() {
     RUN_TEST(test_data_packet_example_48_bytes);
     RUN_TEST(test_data_packet_rejects_damage);
     RUN_TEST(test_data_packet_limit_255);
+    RUN_TEST(test_config_defaults_legal);
     return UNITY_END();
 }

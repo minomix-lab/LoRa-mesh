@@ -2,4 +2,7 @@
 // #include <LoRaMesh.h>
 #pragma once
 
+#include "config.h"
 #include "packet.h"
+#include "platform.h"
+#include "radio_sx1262.h"  // только на плате
