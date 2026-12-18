@@ -8,3 +8,8 @@
 # мусор
 __pycache__/
 *.log
+# рабочие копии Claude Code
+.claude/worktrees/
+
+# сборка проверок
+tests/build/
