@@ -76,7 +76,8 @@ public:
     Gateway(const Config& cfg, IClock& clock, Node& node, IServerLink& link,
             Uplink& uplink, DownlinkParser& parser);
 
-    // Вызвать после node.begin(): роль в заголовках своих пакетов - «шлюз».
+    // Вызвать после node.begin(): роль в заголовках своих пакетов - «шлюз»;
+    // с этой ролью узел отвечает листам «путь к шлюзу есть».
     void begin();
     // Вызывать в каждом круге после node.loop().
     void loop();
@@ -89,6 +90,7 @@ public:
     bool sendOwn(const uint8_t* data, size_t len);
 
     // Точное время (UNIX, секунды), например из интернета (NTP).
+    // Оно же уходит узлу: он кладёт его в подтверждения листам.
     void setUnixTime(uint32_t unixSec);
     // Сейчас по точным часам; 0 - время неизвестно.
     uint32_t unixTime();

@@ -1,7 +1,23 @@
 // Круг работы сетевого узла (заметка «Алгоритмы работы узлов»):
 // принять всё, что пришло по радио, отдать затоплению (forwarder.h),
-// передать из очереди то, чему пора. Шлюз позже добавит сюда отправку
-// на сервер, почтовые ящики - хранение команд для листов.
+// ответить соседу-листу, передать из очереди то, чему пора. Почтовые
+// ящики (хранение команд для листов) добавятся позже.
+//
+// Ответ листу (заметка «О двунаправленной связи с автономными узлами»):
+// - пакет замеров от листа с отметкой «нужно подтверждение», услышанный
+//   прямо от листа (счётчик прыжков ещё H_нач, то есть его никто не
+//   передавал дальше), - ответить подтверждением после паузы: кто слышит
+//   лист лучше, отвечает раньше;
+// - в подтверждении - время узла и «путь к шлюзу есть», если узел сам
+//   шлюз или за последние T_мая слышал маяк;
+// - услышал подтверждение другого соседа тому же пакету листа - свой
+//   ответ отменить (Э-03);
+// - повтор того же пакета от листа (подтверждение до него не дошло) -
+//   ответить снова, а дальше пакет не передавать: это уже делает
+//   затопление, повтор оно не передаёт (В-08).
+// Подтверждение идёт только напрямую (счётчик прыжков 0). В его заголовке
+// номер устройства - номер листа-адресата, номер пакета - свой счётчик
+// узла; номер пакета листа, на который это ответ, лежит внутри (ackSeq).
 //
 // Файл без Arduino.h: проверяется на компьютере.
 #pragma once
@@ -33,6 +49,9 @@ public:
         uint32_t filtered = 0;      // отброшено фильтром проверки
         int16_t lastRssi = 0;       // сила последнего сигнала (Э-05)
         float lastSnr = 0;
+        uint32_t leafAcks = 0;       // подтверждений листам поставлено в очередь
+        uint32_t leafAcksCancelled = 0;  // из них отменено: ответил другой сосед (Э-03)
+        uint32_t beacons = 0;        // услышано маяков
     };
 
     using PacketHandler = void (*)(const ReceivedPacket& p, void* ctx);
@@ -63,12 +82,38 @@ public:
         return fwd_.sendOwn(data, len, delayMs);
     }
 
+    // --- Время и путь к шлюзу (для ответа листу) ---
+    // Точное время (UNIX, секунды): от шлюза (NTP, сервер) или из маяка.
+    void setUnixTime(uint32_t unixSec);
+    // Сейчас по точным часам; 0 - время неизвестно.
+    uint32_t unixTime();
+    bool hasTime() const { return timeSet_; }
+    // Есть ли путь к шлюзу: узел сам шлюз или за последние T_мая слышал маяк.
+    bool hasGatewayPath();
+
     const Stats& stats() const { return stats_; }
     const Forwarder::Stats& forwardStats() const { return fwd_.stats(); }
     Forwarder& forwarder() { return fwd_; }
     const Config& config() const { return cfg_; }
 
+    // Сколько ответов листам помнится, чтобы отменить их по Э-03.
+    static constexpr size_t kPendingAcks = 4;
+
 private:
+    // Свой ответ листу, который ещё можно отменить.
+    struct PendingAck {
+        bool used;
+        uint16_t leaf;     // номер листа
+        uint16_t leafSeq;  // номер его пакета
+        uint16_t ackSeq;   // номер нашего подтверждения (в заголовке)
+        uint32_t untilMs;  // после этого забыть: подтверждение уже передано
+    };
+
+    void handlePacket(const ReceivedPacket& p);
+    void answerLeaf(const ReceivedPacket& p);
+    void hearAck(const ReceivedPacket& p);
+    uint32_t replyPauseMs(int16_t rssi);
+
     Config cfg_;
     IClock& clock_;
     IRadio& radio_;
@@ -77,6 +122,12 @@ private:
     uint16_t seq_ = 0;
     Role role_ = Role::Node;
     uint32_t lastExpireMs_ = 0;
+    bool timeSet_ = false;
+    uint32_t unixBase_ = 0;  // точное время в момент timeBaseMs_
+    uint32_t timeBaseMs_ = 0;
+    bool heardBeacon_ = false;
+    uint32_t lastBeaconMs_ = 0;
+    PendingAck pending_[kPendingAcks] = {};
     PacketHandler handler_ = nullptr;
     void* handlerCtx_ = nullptr;
     RxFilter filter_ = nullptr;

@@ -59,6 +59,8 @@ public:
         rssi_[a][b] = rssi;
         rssi_[b][a] = rssi;
     }
+    // Узел to перестаёт слышать узел from (в одну сторону; link вернёт связь).
+    void cut(int to, int from) { rssi_[to][from] = kNoLink; }
     bool hears(int to, int from) const { return rssi_[to][from] != kNoLink; }
 
     // Время в эфире: как у SF7 125 кГц, грубо - 30 мс + 1,6 мс на байт.
@@ -97,7 +99,10 @@ class FakeRadio : public IRadio {
 public:
     FakeRadio(FakeMedium& m, int id) : m_(m), id_(id) { m.attach(id, this); }
 
-    bool begin() override { return true; }
+    bool begin() override {
+        ++begins;
+        return true;
+    }
     int send(const uint8_t* data, size_t len) override {
         ++sent;
         if (failSends > 0) {
@@ -127,7 +132,7 @@ public:
         return true;
     }
     uint32_t airTimeMs(size_t len) override { return FakeMedium::airTimeMs(len); }
-    void sleep() override {}
+    void sleep() override { ++sleeps; }
 
     // Эфир кладёт сюда принятый пакет.
     void deliver(const uint8_t* data, size_t len, int16_t rssi) {
@@ -145,6 +150,8 @@ public:
     uint32_t sent = 0;
     uint32_t received = 0;
     uint32_t cadChecks = 0;
+    uint32_t begins = 0;  // сколько раз радио включали
+    uint32_t sleeps = 0;  // сколько раз усыпляли
 
 private:
     static constexpr size_t kInbox = 8;

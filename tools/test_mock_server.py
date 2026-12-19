@@ -60,6 +60,24 @@ class PacketFormat(unittest.TestCase):
         self.assertEqual("влажность 55,40 %", ms.sensor_value(2, d["sensors"][1][1][4])[1])
         self.assertEqual("давление 1012,8 гПа", ms.sensor_value(3, d["sensors"][2][1][4])[1])
 
+    def test_no_value(self):
+        # В-19: датчик не ответил - в пакете все байты значения 0xFF.
+        pkt = bytearray(ms.encode_header(1, ms.TYPE_DATA, ms.ROLE_LEAF, 50, 9, 4, ms.FLAG_NEED_ACK))
+        pkt += bytes([255]) + (100).to_bytes(4, "little") + bytes([6, 2, 2])
+        pkt += bytes([1]) + (2345).to_bytes(2, "little") + b"\xff\xff"    # температура
+        pkt += bytes([6]) + b"\xff" + bytes([40])                         # шум, 1 байт
+        d = ms.decode_data(bytes(pkt))
+        (_, temps), (_, noise) = d["sensors"]
+        self.assertEqual((23.45, "температура 23,45 °C"), ms.sensor_value(1, temps[0]))
+        self.assertEqual((None, "температура нет значения"), ms.sensor_value(1, temps[1]))
+        self.assertEqual((None, "шум нет значения"), ms.sensor_value(6, noise[0]))
+        self.assertEqual(40, ms.sensor_value(6, noise[1])[0])
+        # -0,02 °C (так устройство записывает настоящее -0,01) - обычное значение.
+        self.assertEqual(-0.02, ms.sensor_value(1, 0xFFFE)[0])
+        core, lines = quiet_server()
+        core.show_data(d, 1797588000, -70, 8.0, 1797588000)
+        self.assertIn("температура нет значения", lines[-1])
+
     def test_damaged_data_rejected(self):
         with self.assertRaises(ms.PacketError):
             ms.decode_data(EXAMPLE_48[:-1])           # оборван
