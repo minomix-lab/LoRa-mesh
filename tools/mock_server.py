@@ -7,7 +7,9 @@
                    «передал в эфир» / «пакет испорчен»;
 - веб-панель на http://localhost:8080/ (файлы в папке web) и JSON для неё
   под /api/...;
-- команды в консоли: cmd, list, cancel, help, quit.
+- команды в консоли: cmd, list, cancel, help, quit;
+- запасной канал по USB (ключ --serial): шлюз без Wi-Fi шлёт те же
+  запросы строками в порт, см. раздел «USB» ниже и tools/README.md.
 
 Только стандартная библиотека Python 3. Формат пакетов - как в
 LoRaMesh/src/packet.h и payloads.h (младший байт первым).
@@ -40,6 +42,10 @@ MAX_BODY = 64 * 1024     # больше шлюз за раз не пришлёт
 MAX_PACKETS = 64         # пакетов в одном запросе /uplink
 MAX_ROWS = 300           # строк замеров в памяти для панели
 MAX_LOG = 200            # строк журнала для панели
+
+# Канал, по которому пришёл запрос шлюза.
+WIFI, USB = "wifi", "usb"
+CHANNEL_TEXT = {WIFI: "Wi-Fi", USB: "USB"}
 
 # ---------------------------------------------------------------- формат пакета
 
@@ -285,6 +291,7 @@ class MockServer:
         self.seq = random.randint(0, 0xFFFF)
         self.last_poll = None
         self.last_uplink = None
+        self.channel = None           # канал последнего обращения шлюза (WIFI или USB)
         self.stats = {"packets": 0, "duplicates": 0, "bad": 0}
 
     def say(self, text, now):
@@ -293,7 +300,7 @@ class MockServer:
 
     # ---------- приём пакетов
 
-    def uplink(self, body, now):
+    def uplink(self, body, now, channel=WIFI):
         """body - разобранный JSON запроса. Возвращает (код HTTP, ответ)."""
         if not isinstance(body, dict) or not isinstance(body.get("packets"), list):
             return 400, {"error": "нужен объект с полем packets (список)"}
@@ -304,9 +311,10 @@ class MockServer:
         result = {"accepted": 0, "duplicates": 0, "bad": 0}
         with self.lock:
             self.last_uplink = now
+            self.channel = channel
             self.forget_old(now)
             for item in packets:
-                kind = self.uplink_one(item, gateway, now)
+                kind = self.uplink_one(item, gateway, now, channel)
                 result[kind] += 1
                 self.stats["packets" if kind == "accepted" else kind] += 1
         return 200, result
@@ -315,7 +323,7 @@ class MockServer:
         for key in [k for k, t in self.seen.items() if now - t > self.dedup]:
             del self.seen[key]
 
-    def uplink_one(self, item, gateway, now):
+    def uplink_one(self, item, gateway, now, channel=WIFI):
         if not isinstance(item, dict) or not isinstance(item.get("data"), str):
             self.say(f"шлюз {gateway}: пакет без поля data, пропущен", now)
             return "bad"
@@ -340,7 +348,7 @@ class MockServer:
             return "duplicates"
         try:
             if h["type"] == TYPE_DATA:
-                self.show_data(decode_data(raw), received, rssi, snr, now)
+                self.show_data(decode_data(raw), received, rssi, snr, now, channel)
             elif h["type"] == TYPE_RESULT:
                 self.show_result(decode_result(raw), now)
             else:
@@ -352,7 +360,7 @@ class MockServer:
         self.seen[key] = now
         return "accepted"
 
-    def show_data(self, d, received, rssi, snr, now):
+    def show_data(self, d, received, rssi, snr, now, channel=WIFI):
         h = d["header"]
         exact = bool(h["flags"] & FLAG_TIME_EXACT)
         # Нет точного времени - в пакете «сколько секунд назад» (протокол, п. 4).
@@ -368,9 +376,11 @@ class MockServer:
                 "device": h["device"], "seq": h["seq"], "time": stamp(t),
                 "exact": exact, "values": values, "rssi": rssi, "snr": snr,
                 "battery": battery_text(d["battery"]),
+                "source": CHANNEL_TEXT[channel],
             })
         signal = f", RSSI {rssi}" if rssi is not None else ""
         note = "" if exact else ", время примерное"
+        note += ", через USB" if channel == USB else ""
         low = ", батарея садится" if h["flags"] & FLAG_LOW_BATTERY else ""
         head = (f"устройство {h['device']}, пакет {h['seq']} "
                 f"({battery_text(d['battery'])}{low}{signal}{note}): ")
@@ -454,11 +464,12 @@ class MockServer:
             self.say(f"команда {cmd_id} отменена", now)
             return True
 
-    def downlink(self, reports, now):
+    def downlink(self, reports, now, channel=WIFI):
         """Отчёты шлюза [(номер, "sent"|"rejected")] и выдача команд.
         Возвращает {"packets": [{"id":..., "data": base64}]}."""
         with self.lock:
             self.last_poll = now
+            self.channel = channel
             for cmd_id, status in reports:
                 cmd = self.commands.get(cmd_id)
                 if cmd is None or cmd["state"] not in (WAITING, SENT):
@@ -513,6 +524,7 @@ class MockServer:
                 "gateway": {
                     "online": ago is not None and ago <= 2 * self.poll,
                     "last_poll_ago": ago, "last_uplink_ago": up, "poll_period": self.poll,
+                    "channel": None if self.channel is None else CHANNEL_TEXT[self.channel],
                 },
                 "measurements": list(reversed(self.rows)),
                 "commands": commands,
@@ -567,6 +579,40 @@ class ContentTypeError(Exception):
     """Запрос не в формате JSON (ответ 415)."""
 
 
+# Общая обработка запросов шлюза: её вызывают и HTTP, и канал USB,
+# поэтому логика одна. Возвращают (код HTTP, ответ JSON).
+
+def parse_json_text(data):
+    """Текст или байты -> JSON; ValueError, если это не JSON."""
+    try:
+        if isinstance(data, bytes):
+            data = data.decode("utf-8")
+        return json.loads(data)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        raise ValueError("тело запроса - не JSON") from None
+
+
+def process_uplink(core, data, now, channel=WIFI):
+    """POST /uplink: data - тело запроса (текст или байты)."""
+    try:
+        body = parse_json_text(data)
+    except ValueError as e:
+        return 400, {"error": str(e)}
+    return core.uplink(body, now, channel)
+
+
+def process_downlink_get(core, path_and_query, now, channel=WIFI):
+    """GET /downlink?...: path_and_query - адрес с параметрами."""
+    url = urlsplit(path_and_query)
+    if url.path != "/downlink":
+        return 404, {"error": "неизвестный адрес"}
+    try:
+        reports = parse_reports_query(url.query)
+    except ValueError:
+        return 400, {"error": "sent и rejected - номера через запятую"}
+    return 200, core.downlink(reports, now, channel)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "LoRaMeshMock/1.0"
 
@@ -586,8 +632,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def read_json(self, strict):
-        """Тело запроса как JSON. strict - только с Content-Type: application/json
+    def read_body(self, strict):
+        """Тело запроса (байты), проверив тип и длину. strict - только с Content-Type: application/json
         (для панели: чужая страница в браузере так отправить не сможет)."""
         ctype = self.headers.get_content_type()
         if strict and ctype != "application/json":
@@ -600,20 +646,13 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("неверный Content-Length") from None
         if not 0 < size <= MAX_BODY:
             raise ValueError(f"тело запроса должно быть от 1 до {MAX_BODY} байт")
-        try:
-            return json.loads(self.rfile.read(size).decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
-            raise ValueError("тело запроса - не JSON") from None
+        return self.rfile.read(size)
 
     def do_GET(self):
         url = urlsplit(self.path)
         now = time.time()
         if url.path == "/downlink":
-            try:
-                reports = parse_reports_query(url.query)
-            except ValueError:
-                return self.reply_json(400, {"error": "sent и rejected - номера через запятую"})
-            return self.reply_json(200, self.core.downlink(reports, now))
+            return self.reply_json(*process_downlink_get(self.core, self.path, now))
         if url.path == "/api/state":
             return self.reply_json(200, self.core.state(now))
         if url.path in WEB_FILES:
@@ -638,9 +677,10 @@ class Handler(BaseHTTPRequestHandler):
         if url.path not in routes:
             return self.reply_json(404, {"error": "неизвестный адрес"})
         try:
-            body = self.read_json(strict=routes[url.path])
+            data = self.read_body(strict=routes[url.path])
             if url.path == "/uplink":
-                return self.reply_json(*self.core.uplink(body, now))
+                return self.reply_json(*process_uplink(self.core, data, now))
+            body = parse_json_text(data)
             if url.path == "/downlink":
                 return self.reply_json(200, self.core.downlink(parse_reports_json(body), now))
             if not isinstance(body, dict):
@@ -665,6 +705,150 @@ def make_server(host, port, core):
     server.daemon_threads = True
     server.core = core
     return server
+
+
+# ---------------------------------------------------------------- USB
+
+# Запасной канал: шлюз без Wi-Fi пишет в USB-порт строки (UTF-8, конец \n):
+#   плата -> компьютер            компьютер -> плата
+#   @HELLO <номер шлюза>          @OK 200 <unix>
+#   @UP <JSON как в POST /uplink> @OK <код HTTP> <unix>
+#   @POLL /downlink?gateway=1&sent=17&rejected=19
+#                                 @DOWN <код HTTP> <unix> <JSON как в ответе GET /downlink>
+#   другой @...                   @ERR unknown
+#   строка без @ - журнал платы, ответа нет.
+# <unix> - время сервера в секундах UNIX: по нему плата ставит часы
+# (как по заголовку Date в HTTP).
+
+SERIAL_BAUD = 115200
+SERIAL_RETRY = 2.0            # через сколько секунд снова искать или открывать порт
+ESP32S3_USB = (0x303A, 0x1001)  # VID:PID платы ESP32-S3 со встроенным USB
+VENDOR_DIR = Path(__file__).resolve().parent / "vendor"
+PYSERIAL_WHEEL = VENDOR_DIR / "pyserial-3.5-py2.py3-none-any.whl"
+MAX_LINE = 2 * MAX_BODY       # строка длиннее - мусор, выбрасываем
+
+
+def handle_serial_line(core, line, now):
+    """Одна строка от платы. Возвращает строку ответа (без \\n) или None."""
+    line = line.rstrip("\r\n")
+    if not line.strip():
+        return None
+    if not line.startswith("@"):
+        core.say(f"плата: {line}", now)
+        return None
+    word, _, rest = line.partition(" ")
+    rest = rest.strip()
+    unix = int(now)
+    if word == "@HELLO":
+        core.say(f"шлюз {rest or '?'} подключился по USB", now)
+        return f"@OK 200 {unix}"
+    if word == "@UP":
+        code, _ = process_uplink(core, rest, now, USB)
+        return f"@OK {code} {unix}"
+    if word == "@POLL":
+        code, body = process_downlink_get(core, rest, now, USB)
+        return f"@DOWN {code} {unix} {json.dumps(body, ensure_ascii=False, separators=(',', ':'))}"
+    return "@ERR unknown"
+
+
+def pump_serial(core, port, stop, now=time.time):
+    """Читает строки из открытого порта и отвечает, пока stop не взведён.
+    Ошибка порта (плату отключили) - исключение наружу."""
+    buf = b""
+    while not stop.is_set():
+        chunk = port.readline()       # с таймаутом: может вернуть пусто или кусок строки
+        if not chunk:
+            continue
+        buf += chunk
+        if not buf.endswith(b"\n"):
+            if len(buf) > MAX_LINE:
+                buf = b""
+            continue
+        text, buf = buf.decode("utf-8", errors="replace"), b""
+        reply = handle_serial_line(core, text, now())
+        if reply is not None:
+            port.write((reply + "\n").encode("utf-8"))
+            port.flush()
+
+
+def import_serial():
+    """pySerial: из tools/vendor (ставить ничего не надо) или установленный."""
+    if PYSERIAL_WHEEL.exists() and str(PYSERIAL_WHEEL) not in sys.path:
+        sys.path.insert(0, str(PYSERIAL_WHEEL))  # wheel - это zip, Python берёт модули прямо из него
+    import serial
+    import serial.tools.list_ports
+    return serial
+
+
+def ports_text(ports):
+    if not ports:
+        return "  (портов нет: плата не подключена или нет драйвера)"
+    lines = []
+    for p in ports:
+        ids = f"{p.vid:04X}:{p.pid:04X}" if p.vid is not None and p.pid is not None else "без VID:PID"
+        lines.append(f"  {p.device} - {p.description} ({ids})")
+    return "\n".join(lines)
+
+
+def find_port(spec, list_ports):
+    """spec - имя порта или auto. Возвращает (порт или None, текст ошибки)."""
+    if spec.lower() != "auto":
+        return spec, ""
+    ports = list(list_ports())
+    boards = [p for p in ports if (p.vid, p.pid) == ESP32S3_USB]
+    if len(boards) == 1:
+        return boards[0].device, ""
+    what = "не найдена ни одна плата" if not boards else f"найдено плат: {len(boards)}, не знаю, какая шлюз"
+    return None, (f"USB: {what} ESP32-S3 (VID:PID 303A:1001). Порты компьютера:\n{ports_text(ports)}\n"
+                  f"Укажите порт явно, например --serial COM5. Ищу снова каждые {SERIAL_RETRY:.0f} с.")
+
+
+def open_error_text(port, e):
+    text = str(e)
+    if isinstance(e, PermissionError) or "Access is denied" in text or "PermissionError" in text:
+        return (f"USB: порт {port} занят другой программой. Закройте монитор порта "
+                f"в Arduino IDE (и другие программы с этим портом). Пробую снова каждые {SERIAL_RETRY:.0f} с.")
+    if "FileNotFoundError" in text or "could not open port" in text:
+        return f"USB: порта {port} нет - плата не подключена или перезагружается. Жду, пробую каждые {SERIAL_RETRY:.0f} с."
+    return f"USB: не открыть порт {port}: {text}. Пробую снова каждые {SERIAL_RETRY:.0f} с."
+
+
+def serial_loop(core, spec, stop, serial_mod=None, sleep=None):
+    """Поток канала USB: найти порт, открыть, обмениваться; порт пропал - ждать
+    и открыть снова. Одно и то же сообщение об ошибке печатается один раз."""
+    serial_mod = serial_mod or import_serial()
+    sleep = sleep or stop.wait
+    last = None
+
+    def tell(text):
+        nonlocal last
+        if text != last:
+            core.say(text, time.time())
+            last = text
+
+    while not stop.is_set():
+        port_name, problem = find_port(spec, serial_mod.tools.list_ports.comports)
+        if port_name is None:
+            tell(problem)
+            sleep(SERIAL_RETRY)
+            continue
+        try:
+            port = serial_mod.Serial(port_name, SERIAL_BAUD, timeout=0.5, write_timeout=2)
+        except (serial_mod.SerialException, OSError, ValueError) as e:
+            tell(open_error_text(port_name, e))
+            sleep(SERIAL_RETRY)
+            continue
+        tell(f"USB: порт {port_name} открыт, жду строки от шлюза")
+        try:
+            pump_serial(core, port, stop)
+        except (serial_mod.SerialException, OSError) as e:
+            tell(f"USB: связь с {port_name} потеряна ({e}). Плата перезагружается или кабель вынут - жду её.")
+        finally:
+            try:
+                port.close()
+            except (serial_mod.SerialException, OSError):
+                pass
+        sleep(SERIAL_RETRY)
 
 
 # ---------------------------------------------------------------- консоль
@@ -758,6 +942,8 @@ def main():
     ap.add_argument("--net", type=int, default=1, help="номер сети в командах (netId, 1)")
     ap.add_argument("--hops", type=int, default=4, help="прыжков у команды (H_нач, 4)")
     ap.add_argument("--first-id", type=int, default=None, help="номер первой команды (по умолчанию случайный)")
+    ap.add_argument("--serial", metavar="PORT", default=None,
+                    help="запасной канал шлюза по USB: порт (COM5) или auto - найти плату ESP32-S3")
     args = ap.parse_args()
 
     core = MockServer(net=args.net, hops=args.hops, retry=args.retry, dedup=args.dedup,
@@ -777,6 +963,16 @@ def main():
             print(f"  http://{a}:{args.port}")
     else:
         print("Адрес компьютера в сети не найден: посмотрите ipconfig, строка IPv4.")
+    stop = threading.Event()
+    if args.serial:
+        try:
+            serial_mod = import_serial()
+        except ImportError as e:
+            print(f"Не удалось загрузить pySerial ({e}): нет файла {PYSERIAL_WHEEL}?")
+            sys.exit(1)
+        print(f"Канал USB: {'ищу плату ESP32-S3' if args.serial.lower() == 'auto' else 'порт ' + args.serial}, "
+              f"{SERIAL_BAUD} бод. Монитор порта Arduino IDE должен быть закрыт.")
+        threading.Thread(target=serial_loop, args=(core, args.serial, stop, serial_mod), daemon=True).start()
     print("Наберите help - список команд. Остановить - quit или Ctrl+C.", flush=True)
     threading.Thread(target=console_loop, args=(core, server), daemon=True).start()
     try:
@@ -784,6 +980,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        stop.set()
         server.server_close()
         print("Сервер остановлен.")
 
