@@ -1,24 +1,15 @@
 #include "packet.h"
 
+#include "bytes.h"
+
 namespace loramesh {
 
 namespace {
 
-void put16(uint8_t* p, uint16_t v) {
-    p[0] = static_cast<uint8_t>(v);
-    p[1] = static_cast<uint8_t>(v >> 8);
-}
-void put32(uint8_t* p, uint32_t v) {
-    for (int i = 0; i < 4; ++i) p[i] = static_cast<uint8_t>(v >> (8 * i));
-}
-uint16_t get16(const uint8_t* p) {
-    return static_cast<uint16_t>(p[0] | (p[1] << 8));
-}
-uint32_t get32(const uint8_t* p) {
-    uint32_t v = 0;
-    for (int i = 0; i < 4; ++i) v |= static_cast<uint32_t>(p[i]) << (8 * i);
-    return v;
-}
+using bytes::get16;
+using bytes::get32;
+using bytes::put16;
+using bytes::put32;
 
 constexpr uint8_t kMaxType = static_cast<uint8_t>(PacketType::UserData);
 constexpr uint8_t kMaxRole = static_cast<uint8_t>(Role::Gateway);
