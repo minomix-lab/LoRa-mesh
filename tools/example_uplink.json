@@ -1,0 +1,9 @@
+{
+  "gateway": 1,
+  "packets": [
+    { "received_at": "2026-12-18T10:05:00Z", "rssi": -87, "snr": 7.5,
+      "data": "BwI0Eu++NcggBCVrBgUDASkJLgksCYj/AAACfBWGFZAVmhWkFQOUJ5MnkieRJ5An" },
+    { "received_at": "2026-12-18T10:05:02Z", "rssi": -60, "snr": 9.0,
+      "data": "BwUBABIAAwUAAAA=" }
+  ]
+}

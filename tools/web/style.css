@@ -1,0 +1,50 @@
+body {
+  margin: 0;
+  font-family: "Segoe UI", Arial, sans-serif;
+  font-size: 15px;
+  color: #1d232b;
+  background: #f3f5f7;
+}
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 20px;
+  background: #ffffff;
+  border-bottom: 1px solid #d8dde3;
+}
+h1 { font-size: 20px; margin: 0; }
+h2 { font-size: 17px; margin: 0 0 10px; }
+main { max-width: 1100px; margin: 0 auto; padding: 16px 20px; }
+section {
+  background: #ffffff;
+  border: 1px solid #d8dde3;
+  border-radius: 8px;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+}
+.badge { padding: 6px 12px; border-radius: 16px; font-weight: 600; }
+.badge.on { background: #dcf3e2; color: #17652f; }
+.badge.off { background: #fbe3e1; color: #8c2219; }
+form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: #4a5562; }
+input, select, button { font: inherit; padding: 6px 8px; border: 1px solid #b9c2cc; border-radius: 6px; }
+input[type="number"] { width: 110px; }
+button { background: #1f6feb; color: #ffffff; border-color: #1f6feb; cursor: pointer; }
+button.small { padding: 2px 8px; font-size: 13px; background: #ffffff; color: #8c2219; border-color: #d9a5a0; }
+.hint { color: #6a7581; font-size: 13px; font-weight: normal; }
+#form-msg { font-size: 13px; }
+#form-msg.err { color: #8c2219; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e6e9ed; vertical-align: top; }
+th { font-size: 13px; color: #4a5562; font-weight: 600; }
+tbody tr:hover { background: #f7f9fb; }
+.st-waiting { color: #8a5a00; }
+.st-sent { color: #1f5fbf; }
+.st-done { color: #17652f; font-weight: 600; }
+.st-rejected, .st-cancelled { color: #8c2219; }
+.empty { color: #6a7581; font-style: italic; }
+#log { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow-y: auto; font-family: Consolas, monospace; font-size: 13px; }
+#log li { padding: 2px 0; border-bottom: 1px dotted #e6e9ed; }
+#log .t { color: #6a7581; margin-right: 8px; }
