@@ -4,11 +4,11 @@ rem Запуск: двойной щелчок по этому файлу. В к�
 chcp 65001 >nul
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
-rem Компилятор g++ (WinLibs, ставится командой: winget install BrechtSanders.WinLibs.POSIX.UCRT)
+rem Компилятор g++ (WinLibs, ставится командой: winget install --id BrechtSanders.WinLibs.POSIX.UCRT --source winget)
 where g++ >nul 2>nul || set "PATH=%LOCALAPPDATA%\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin;%PATH%"
 where g++ >nul 2>nul || (
   echo Не найден компилятор g++. Установите его командой в PowerShell:
-  echo   winget install BrechtSanders.WinLibs.POSIX.UCRT
+  echo   winget install --id BrechtSanders.WinLibs.POSIX.UCRT --source winget --accept-source-agreements --accept-package-agreements
   echo затем закройте и снова откройте окно и запустите проверки ещё раз.
   goto :end_fail
 )
