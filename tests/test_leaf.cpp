@@ -1,0 +1,444 @@
+// Проверки сеанса связи листа (leaf.h): лист и один сосед в общем «эфире»
+// (tests/fakes.h). Сеть из нескольких узлов со шлюзом - в test_network.cpp.
+// Запуск: tests/run_tests.bat
+#include <string.h>
+
+#include "check.h"
+#include "fakes.h"
+
+#include "leaf.h"
+#include "node.h"
+#include "payloads.h"
+
+using namespace loramesh;
+using namespace fake;
+
+namespace {
+
+constexpr uint32_t kUnix = 1800000000UL;  // точное время у соседа (2027 год)
+constexpr uint16_t kCodes[] = {1, 2};       // температура, влажность
+constexpr uint8_t kWidths[] = {2, 2};
+
+uint16_t g_batteryMv = 0;
+uint16_t readBattery() { return g_batteryMv; }
+
+uint8_t widthOf(uint16_t code) { return code <= 5 ? 2 : (code <= 6 ? 1 : 2); }
+
+// Что сосед услышал от листа.
+struct Heard {
+    int dataPackets = 0;       // новых пакетов замеров
+    int duplicates = 0;        // повторов
+    uint8_t last[kMaxPacket];  // последний новый пакет замеров
+    size_t lastLen = 0;
+    int samples = 0;           // замеров во всех новых пакетах
+};
+
+// Лист 0 и сосед 1 (сетевой узел) слышат друг друга.
+struct Bench {
+    FakeTime t;
+    FakeMedium medium{t};
+    FakeClock leafClock{t, 5}, nodeClock{t, 9};
+    FakeRadio leafRadio{medium, 0}, nodeRadio{medium, 1};
+    FakeStorage storage;
+    Config leafCfg, nodeCfg;
+    Leaf* leaf = nullptr;
+    Node* node = nullptr;
+    Heard heard;
+
+    explicit Bench(const Config& leafBase = Config(), bool gatewayPath = true, bool nodeTime = true)
+        : leafCfg(leafBase) {
+        medium.link(0, 1, -60);
+        leafCfg.deviceId = 50;
+        nodeCfg.deviceId = 2;
+        leaf = new Leaf(leafCfg, leafClock, leafRadio, storage);
+        node = new Node(nodeCfg, nodeClock, nodeRadio);
+        node->begin();
+        if (gatewayPath) node->setRole(Role::Gateway);  // шлюз: путь к шлюзу есть
+        if (nodeTime) node->setUnixTime(kUnix);
+        node->onPacket([](const ReceivedPacket& p, void* c) {
+            Heard& h = *static_cast<Heard*>(c);
+            if (p.header.type != PacketType::Data) return;
+            if (p.result == RxResult::Duplicate) {
+                ++h.duplicates;
+                return;
+            }
+            ++h.dataPackets;
+            memcpy(h.last, p.data, p.len);
+            h.lastLen = p.len;
+            h.samples += p.data[kHeaderSize + 6];
+        }, &heard);
+    }
+    ~Bench() {
+        delete node;
+        delete leaf;
+    }
+
+    // Пробуждение листа с датчиками; время по своим часам.
+    void wake(uint32_t nowSec = 1000, bool exact = false, ResetReason r = ResetReason::DeepSleep) {
+        leaf->begin(nowSec, exact, r);
+        leaf->setSensors(kCodes, kWidths, 2);
+    }
+    // n замеров через step секунд (часы двигаются сами).
+    void measure(int n, uint32_t stepSec = 60) {
+        for (int i = 0; i < n; ++i) {
+            if (i > 0) t.ms += stepSec * 1000;
+            const int32_t v[2] = {2300 + i, 5000 + i};
+            leaf->addMeasurement(v);
+        }
+    }
+    // Сеанс до конца, не дольше limitMs.
+    SessionResult session(uint32_t limitMs = 20000) {
+        if (!leaf->startSession()) return leaf->result();
+        for (uint32_t k = 0; k < limitMs && leaf->running(); ++k) step();
+        run(1000);  // соседу дать закончить свои передачи
+        return leaf->result();
+    }
+    void step() {
+        ++t.ms;
+        medium.tick();
+        node->loop();
+        if (leaf->running()) leaf->loop();
+    }
+    void run(uint32_t ms) {
+        for (uint32_t k = 0; k < ms; ++k) step();
+    }
+};
+
+}  // namespace
+
+// В-19: «нет значения» - одни единицы; настоящее такое значение - на 1 меньше.
+void test_no_value_encoding() {
+    TEST_ASSERT_EQUAL_UINT32(0xFF, noValueRaw(1));
+    TEST_ASSERT_EQUAL_UINT32(0xFFFF, noValueRaw(2));
+    TEST_ASSERT_EQUAL_UINT32(0xFFFFFF, noValueRaw(3));
+    TEST_ASSERT_EQUAL_UINT32(0xFFFFFFFFUL, noValueRaw(4));
+    TEST_ASSERT_TRUE(isNoValue(0xFFFF, 2));
+    TEST_ASSERT_FALSE(isNoValue(0xFFFE, 2));
+
+    Header h;
+    h.net = 1;
+    h.device = 50;
+    DataPacketWriter w;
+    TEST_ASSERT_TRUE(w.begin(h, 200, 1000, 60, 3));
+    const int32_t v[3] = {2345, -1, 777};
+    const bool present[3] = {true, true, false};
+    TEST_ASSERT_TRUE(w.addSensor(1, 2, v, present));
+    const uint8_t* d = w.data() + kHeaderSize + kDataFixedSize + 1;  // после кода датчика
+    TEST_ASSERT_EQUAL_HEX8(0x29, d[0]);  // 2345 = 0x0929
+    TEST_ASSERT_EQUAL_HEX8(0x09, d[1]);
+    TEST_ASSERT_EQUAL_HEX8(0xFE, d[2]);  // -1 ушло как -2
+    TEST_ASSERT_EQUAL_HEX8(0xFF, d[3]);
+    TEST_ASSERT_EQUAL_HEX8(0xFF, d[4]);  // нет значения
+    TEST_ASSERT_EQUAL_HEX8(0xFF, d[5]);
+}
+
+// Замеры дошли, сосед подтвердил: замеры стёрты, часы подведены, время
+// замеров переведено на точное (В-01).
+void test_ack_erases_and_sets_time() {
+    Bench b;
+    b.wake(1000, false);
+    b.measure(3);  // по своим часам: 1000, 1060, 1120
+    TEST_ASSERT_TRUE(b.leaf->sendDue());  // ещё ни разу не отправлял
+    TEST_ASSERT_TRUE(b.session() == SessionResult::Delivered);
+    TEST_ASSERT_EQUAL(0, b.leaf->state().count());
+    TEST_ASSERT_EQUAL(1, b.heard.dataPackets);
+    TEST_ASSERT_EQUAL(3, b.heard.samples);
+    TEST_ASSERT_EQUAL(1, b.leaf->stats().transmissions);
+    TEST_ASSERT_EQUAL(3, b.leaf->stats().measurementsSent);
+    TEST_ASSERT_EQUAL(1, b.leafRadio.begins);
+    TEST_ASSERT_TRUE(b.leaf->timeExact());
+    TEST_ASSERT_TRUE(b.leaf->timeChanged());
+    const uint32_t now = b.leaf->nowSec();
+    const uint32_t nodeNow = b.node->unixTime();  // kUnix + 2 минуты замеров
+    TEST_ASSERT_TRUE(now + 1 >= nodeNow && now <= nodeNow + 1);
+
+    // В пакете без точного времени - «секунд назад» первого замера, шаг 60 с.
+    Header h;
+    TEST_ASSERT_TRUE(decodeHeader(b.heard.last, b.heard.lastLen, h));
+    TEST_ASSERT_TRUE(h.role == Role::Leaf);
+    TEST_ASSERT_TRUE((h.flags & flags::NeedAck) != 0);
+    TEST_ASSERT_TRUE((h.flags & flags::TimeExact) == 0);
+    DataSummary s;
+    TEST_ASSERT_TRUE(decodeData(b.heard.last, b.heard.lastLen, widthOf, s, nullptr, nullptr));
+    TEST_ASSERT_EQUAL(120, s.firstSampleTime);
+    TEST_ASSERT_EQUAL(60, s.periodSec);
+    TEST_ASSERT_EQUAL(3, s.samples);
+    TEST_ASSERT_EQUAL(2, s.sensors);
+    TEST_ASSERT_EQUAL(kBatteryUnknown, s.battery);  // функции заряда нет (П-04)
+
+    // Следующие замеры - уже с точным временем.
+    b.leaf->end();
+    TEST_ASSERT_EQUAL(1, b.leafRadio.sleeps);
+    b.measure(1);
+    TEST_ASSERT_TRUE((b.leaf->state().at(0).flags & LeafMeasurement::TimeExact) != 0);
+}
+
+// Подтверждение без пути к шлюзу: замеры остаются (В-12); если
+// keepWithoutGateway выключен - стираются.
+void test_no_gateway_keeps_measurements() {
+    {
+        Bench b(Config(), false);
+        b.wake();
+        b.measure(2);
+        TEST_ASSERT_TRUE(b.session() == SessionResult::KeptNoGateway);
+        TEST_ASSERT_EQUAL(2, b.leaf->state().count());
+        TEST_ASSERT_EQUAL(1, b.leaf->stats().acked);
+        TEST_ASSERT_TRUE(b.leaf->timeExact());  // часы подведены всё равно
+        // Время оставленных замеров переведено на точное.
+        TEST_ASSERT_TRUE(b.leaf->state().at(0).time >= kUnix - 120);
+        TEST_ASSERT_TRUE((b.leaf->state().at(0).flags & LeafMeasurement::TimeExact) != 0);
+    }
+    {
+        Config c;
+        c.keepWithoutGateway = false;
+        Bench b(c, false);
+        b.wake();
+        b.measure(2);
+        TEST_ASSERT_TRUE(b.session() == SessionResult::Delivered);
+        TEST_ASSERT_EQUAL(0, b.leaf->state().count());
+    }
+}
+
+// Никто не отвечает: N_попыт передач с паузами, замеры остаются (В-02).
+void test_no_answer_retries() {
+    Bench b;
+    b.medium.cut(1, 0);  // сосед не слышит лист
+    b.wake();
+    b.measure(2);
+    TEST_ASSERT_TRUE(b.session() == SessionResult::NoAck);
+    TEST_ASSERT_EQUAL(Config().sendAttempts, b.leaf->stats().transmissions);
+    TEST_ASSERT_EQUAL(Config().sendAttempts - 1, b.leaf->stats().retries);
+    TEST_ASSERT_EQUAL(1, b.leaf->stats().noAck);
+    TEST_ASSERT_EQUAL(2, b.leaf->state().count());
+    TEST_ASSERT_EQUAL(Config().sendAttempts, b.leafRadio.cadChecks);
+}
+
+// Повтор того же пакета - с тем же номером; сосед отвечает на повтор
+// снова, но дальше его не передаёт (В-08).
+void test_lost_ack_retry_same_seq() {
+    Bench b;
+    b.medium.cut(0, 1);  // лист не слышит соседа: первое подтверждение пропадёт
+    b.wake();
+    b.measure(1);
+    TEST_ASSERT_TRUE(b.leaf->startSession());
+    for (int k = 0; k < 20000 && b.leaf->stats().retries == 0; ++k) b.step();
+    TEST_ASSERT_EQUAL(1, b.leaf->stats().retries);
+    b.medium.link(0, 1, -60);
+    for (int k = 0; k < 20000 && b.leaf->running(); ++k) b.step();
+    b.run(1000);
+    TEST_ASSERT_TRUE(b.leaf->result() == SessionResult::Delivered);
+    TEST_ASSERT_EQUAL(2, b.leaf->stats().transmissions);
+    TEST_ASSERT_EQUAL(1, b.heard.dataPackets);
+    TEST_ASSERT_EQUAL(1, b.heard.duplicates);
+    TEST_ASSERT_EQUAL(2, b.node->stats().leafAcks);
+    // Дальше сосед передал только первую копию, повтор - нет.
+    TEST_ASSERT_EQUAL(1, b.node->forwardStats().forwarded);
+}
+
+// Канал занят N_CAD раз подряд - передача отложена, замеры целы (В-05).
+void test_channel_busy_gives_up() {
+    Bench b;
+    b.wake();
+    b.measure(1);
+    b.leafRadio.forceBusy = Config().cadAttempts;
+    TEST_ASSERT_TRUE(b.session() == SessionResult::ChannelBusy);
+    TEST_ASSERT_EQUAL(0, b.leafRadio.sent);
+    TEST_ASSERT_EQUAL(Config().cadAttempts, b.leaf->stats().channelBusy);
+    TEST_ASSERT_EQUAL(1, b.leaf->state().count());
+
+    // Занят меньше N_CAD раз - дождался и передал.
+    Bench b2;
+    b2.wake();
+    b2.measure(1);
+    b2.leafRadio.forceBusy = Config().cadAttempts - 1;
+    TEST_ASSERT_TRUE(b2.session() == SessionResult::Delivered);
+
+    // Проверка канала выключена (leafCad = false) - передаёт сразу.
+    Config c;
+    c.leafCad = false;
+    Bench b3(c);
+    b3.wake();
+    b3.measure(1);
+    b3.leafRadio.forceBusy = 100;
+    TEST_ASSERT_TRUE(b3.session() == SessionResult::Delivered);
+    TEST_ASSERT_EQUAL(0, b3.leafRadio.cadChecks);
+}
+
+// Много замеров не влезают в один пакет - несколько пакетов (В-04);
+// разрыв во времени замеров тоже начинает новый пакет.
+void test_split_into_packets() {
+    Bench b;
+    b.wake();
+    b.measure(60);  // 2 датчика по 2 байта: в пакет влезает (255 - 17) / 4 = 59
+    TEST_ASSERT_TRUE(b.leaf->sendDue());  // буфер почти полон
+    TEST_ASSERT_TRUE(b.session() == SessionResult::Delivered);
+    TEST_ASSERT_EQUAL(2, b.heard.dataPackets);
+    TEST_ASSERT_EQUAL(60, b.heard.samples);
+    TEST_ASSERT_EQUAL(0, b.leaf->state().count());
+
+    Bench g;
+    g.wake();
+    g.measure(3);
+    g.t.ms += 600000;  // лист не просыпался 10 минут
+    g.measure(2);
+    TEST_ASSERT_TRUE(g.session() == SessionResult::Delivered);
+    TEST_ASSERT_EQUAL(2, g.heard.dataPackets);
+    TEST_ASSERT_EQUAL(5, g.heard.samples);
+}
+
+// Заряд: ниже U_крит - радио не включается (П-03); ниже U_низ - отметка
+// и периоды вдвое длиннее (П-02); просадка - как ниже U_крит (П-06).
+void test_battery() {
+    Config c;
+    c.readBatteryMv = readBattery;
+
+    g_batteryMv = 3200;  // ниже U_крит 3300
+    Bench crit(c);
+    crit.wake();
+    crit.measure(1);
+    TEST_ASSERT_TRUE(crit.leaf->battery() == BatteryState::Critical);
+    TEST_ASSERT_FALSE(crit.leaf->startSession());
+    TEST_ASSERT_TRUE(crit.leaf->result() == SessionResult::BatteryCritical);
+    crit.leaf->end();
+    TEST_ASSERT_EQUAL(0, crit.leafRadio.begins);
+    TEST_ASSERT_EQUAL(0, crit.leafRadio.sent);
+    TEST_ASSERT_EQUAL(0, crit.leafRadio.sleeps);
+
+    g_batteryMv = 3400;  // ниже U_низ 3500
+    Bench low(c);
+    low.wake();
+    TEST_ASSERT_TRUE(low.leaf->battery() == BatteryState::Low);
+    TEST_ASSERT_EQUAL(2 * Config().sendPeriodMs, low.leaf->sendPeriodMs());
+    TEST_ASSERT_EQUAL(2 * Config().measurePeriodMs, low.leaf->measurePeriodMs());
+    low.measure(1);
+    TEST_ASSERT_TRUE(low.session() == SessionResult::Delivered);
+    Header h;
+    TEST_ASSERT_TRUE(decodeHeader(low.heard.last, low.heard.lastLen, h));
+    TEST_ASSERT_TRUE((h.flags & flags::LowBattery) != 0);
+    const uint8_t level = low.heard.last[kHeaderSize];
+    TEST_ASSERT_TRUE(level > 1 && level < 254);
+
+    g_batteryMv = 4000;  // заряд в норме, но перезагрузка из-за просадки
+    Bench brown(c);
+    brown.wake(1000, false, ResetReason::Brownout);
+    brown.measure(1);
+    TEST_ASSERT_TRUE(brown.leaf->battery() == BatteryState::Critical);
+    TEST_ASSERT_FALSE(brown.leaf->startSession());
+    TEST_ASSERT_EQUAL(0, brown.leafRadio.begins);
+    // Следующее пробуждение после сна - решает замер.
+    brown.wake(1100, false, ResetReason::DeepSleep);
+    TEST_ASSERT_TRUE(brown.leaf->battery() == BatteryState::Normal);
+
+    Bench unknown;  // функции заряда нет
+    unknown.wake();
+    TEST_ASSERT_TRUE(unknown.leaf->battery() == BatteryState::Unknown);
+    TEST_ASSERT_EQUAL(kBatteryUnknown, unknown.leaf->batteryLevel());
+}
+
+// Время следующей отправки: начало следующего периода T_отпр + t_сдвиг
+// (от номера устройства) + t_дрож (Э-06).
+void test_next_send_time() {
+    Bench b(Config(), true, false);  // у соседа нет времени: часы листа не прыгают
+    b.wake(1000, true);
+    b.measure(1);
+    TEST_ASSERT_TRUE(b.session() == SessionResult::Delivered);
+    const uint32_t last = b.leaf->state().lastSendSec();
+    TEST_ASSERT_EQUAL(1000, last);
+    const uint32_t period = Config().sendPeriodMs / 1000;  // 300
+    const uint32_t jitter = Config().jitterMaxMs / 1000;   // 5
+    const uint32_t shift = b.leaf->shiftSec();
+    TEST_ASSERT_TRUE(shift < period - jitter);
+    const uint32_t next = b.leaf->nextSendSec();
+    const uint32_t start = (last / period + 1) * period;  // 1200
+    TEST_ASSERT_TRUE(next >= start + shift && next <= start + shift + jitter);
+    TEST_ASSERT_TRUE(next - last < 2 * period);
+
+    // До этого времени не пора, после - пора.
+    b.measure(1);
+    b.t.ms += (next - b.leaf->nowSec() - 1) * 1000;
+    TEST_ASSERT_FALSE(b.leaf->sendDue());
+    b.t.ms += 2000;
+    TEST_ASSERT_TRUE(b.leaf->sendDue());
+
+    // Соседние номера устройств - далёкие сдвиги.
+    Config c1, c2;
+    c1.deviceId = 1;
+    c2.deviceId = 2;
+    FakeStorage s1, s2;
+    Leaf l1(c1, b.leafClock, b.leafRadio, s1), l2(c2, b.leafClock, b.leafRadio, s2);
+    l1.begin(0, true, ResetReason::PowerOn);
+    l2.begin(0, true, ResetReason::PowerOn);
+    const uint32_t d = l1.shiftSec() > l2.shiftSec() ? l1.shiftSec() - l2.shiftSec()
+                                                     : l2.shiftSec() - l1.shiftSec();
+    TEST_ASSERT_TRUE(d >= 30);
+}
+
+// Память во сне: после «сна» (новый объект) замеры и номер пакета на месте.
+void test_survives_sleep() {
+    Bench b;
+    b.medium.cut(1, 0);
+    b.wake();
+    b.measure(2);
+    TEST_ASSERT_TRUE(b.session() == SessionResult::NoAck);
+    const uint16_t seq = b.leaf->state().peekSeq();
+    b.leaf->end();
+
+    Leaf again(b.leafCfg, b.leafClock, b.leafRadio, b.storage);
+    TEST_ASSERT_TRUE(again.begin(2000, false, ResetReason::DeepSleep) == LeafState::LoadResult::Restored);
+    TEST_ASSERT_EQUAL(2, again.state().count());
+    TEST_ASSERT_EQUAL(seq, again.state().peekSeq());
+    TEST_ASSERT_TRUE(again.state().lastSendSec() != 0);
+}
+
+// Подтверждение другому листу или на другой пакет - не наше.
+void test_foreign_ack_ignored() {
+    Bench b;
+    b.medium.cut(1, 0);  // сосед молчит, отвечаем вручную
+    b.wake();
+    b.measure(1);
+    TEST_ASSERT_TRUE(b.leaf->startSession());
+    b.step();  // собрал пакет
+    b.step();  // передал
+    const uint16_t seq = static_cast<uint16_t>(b.leaf->state().peekSeq() - 1);
+    Header h;
+    h.net = 1;
+    h.type = PacketType::Ack;
+    h.role = Role::Node;
+    h.device = 51;  // другой лист
+    h.seq = 7;
+    Ack a;
+    a.ackSeq = seq;
+    a.flags = ackflags::PathToGateway;
+    AckWriter w;
+    TEST_ASSERT_TRUE(w.begin(h, a));
+    b.leafRadio.deliver(w.data(), w.size(), -50);
+    h.device = 50;
+    a.ackSeq = static_cast<uint16_t>(seq + 1);  // другой пакет
+    TEST_ASSERT_TRUE(w.begin(h, a));
+    b.leafRadio.deliver(w.data(), w.size(), -50);
+    b.step();
+    TEST_ASSERT_EQUAL(0, b.leaf->stats().acked);
+    TEST_ASSERT_EQUAL(2, b.leaf->stats().foreignPackets);
+    a.ackSeq = seq;  // наше
+    TEST_ASSERT_TRUE(w.begin(h, a));
+    b.leafRadio.deliver(w.data(), w.size(), -50);
+    b.step();  // принял подтверждение
+    b.step();  // замеров больше нет - сеанс окончен
+    TEST_ASSERT_TRUE(b.leaf->result() == SessionResult::Delivered);
+}
+
+int main() {
+    UNITY_BEGIN();
+    RUN_TEST(test_no_value_encoding);
+    RUN_TEST(test_ack_erases_and_sets_time);
+    RUN_TEST(test_no_gateway_keeps_measurements);
+    RUN_TEST(test_no_answer_retries);
+    RUN_TEST(test_lost_ack_retry_same_seq);
+    RUN_TEST(test_channel_busy_gives_up);
+    RUN_TEST(test_split_into_packets);
+    RUN_TEST(test_battery);
+    RUN_TEST(test_next_send_time);
+    RUN_TEST(test_survives_sleep);
+    RUN_TEST(test_foreign_ack_ignored);
+    return UNITY_END();
+}

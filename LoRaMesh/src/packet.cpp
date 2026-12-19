@@ -125,7 +125,8 @@ bool DataPacketWriter::begin(const Header& h, uint8_t battery, uint32_t firstSam
     return true;
 }
 
-bool DataPacketWriter::addSensor(uint16_t code, uint8_t width, const int32_t* values) {
+bool DataPacketWriter::addSensor(uint16_t code, uint8_t width, const int32_t* values,
+                                 const bool* present) {
     if (!started_ || values == nullptr || width < 1 || width > 4) return false;
     uint8_t& sensors = buf_[kHeaderSize + 7];
     if (sensors == 255) return false;
@@ -136,7 +137,12 @@ bool DataPacketWriter::addSensor(uint16_t code, uint8_t width, const int32_t* va
     if (len_ + need > kMaxPacket) return false;
     for (size_t i = 0; i < codeLen; ++i) buf_[len_++] = tmp[i];
     for (uint8_t s = 0; s < samples_; ++s) {
-        const uint32_t v = static_cast<uint32_t>(values[s]);
+        const uint32_t mask = noValueRaw(width);
+        uint32_t v = static_cast<uint32_t>(values[s]) & mask;
+        if (present != nullptr && !present[s])
+            v = mask;    // «нет значения»
+        else if (v == mask)
+            v = mask - 1;  // настоящее значение не должно выглядеть как отметка
         for (uint8_t b = 0; b < width; ++b) buf_[len_++] = static_cast<uint8_t>(v >> (8 * b));
     }
     ++sensors;

@@ -1,0 +1,390 @@
+#include "leaf.h"
+
+#include "payloads.h"
+
+namespace loramesh {
+
+namespace {
+
+// Заряд в пакете: 3,0 В и ниже - 1, 4,2 В (полный литиевый аккумулятор) и
+// выше - 254, между ними - по прямой.
+constexpr uint16_t kEmptyMv = 3000;
+constexpr uint16_t kFullMv = 4200;
+
+// Сколько секунд замер может отстоять от ровной сетки «первый + шаг × номер»,
+// чтобы ещё войти в тот же пакет (часы во сне идут не идеально ровно).
+constexpr uint32_t kGridToleranceSec = 5;
+
+uint16_t roundStep(uint32_t sec) {
+    uint32_t s = (sec + 5) / 10 * 10;  // шаг в пакете - по 10 с
+    if (s < 10) s = 10;
+    if (s > 2550) s = 2550;
+    return static_cast<uint16_t>(s);
+}
+
+size_t codeLength(uint16_t code) { return code < 128 ? 1 : 2; }
+
+// Перемешать биты числа (из MurmurHash3, общественное достояние).
+uint32_t mix(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x85EBCA6BUL;
+    x ^= x >> 13;
+    x *= 0xC2B2AE35UL;
+    x ^= x >> 16;
+    return x;
+}
+
+}  // namespace
+
+Leaf::Leaf(const Config& cfg, IClock& clock, IRadio& radio, IStorage& storage)
+    : cfg_(cfg), clock_(clock), radio_(radio), storage_(storage) {}
+
+LeafState::LoadResult Leaf::begin(uint32_t nowSec, bool timeExact, ResetReason reason) {
+    const LeafState::LoadResult r = state_.load(storage_, clock_, cfg_);
+    timeSec_ = nowSec;
+    baseMs_ = clock_.nowMs();
+    exact_ = timeExact;
+    timeChanged_ = false;
+    phase_ = Phase::Idle;
+    result_ = SessionResult::NothingToSend;
+
+    batteryMv_ = cfg_.readBatteryMv != nullptr ? cfg_.readBatteryMv() : 0;
+    if (reason == ResetReason::Brownout) {
+        // П-06: батарея не потянула передачу. В этот раз радио не включаем,
+        // даже если заряд в покое выглядит нормальным; в следующее
+        // пробуждение решит замер.
+        battery_ = BatteryState::Critical;
+        notify(LeafEvent::BatteryCritical, 0);
+    } else if (batteryMv_ == 0) {
+        battery_ = BatteryState::Unknown;  // П-04
+        notify(LeafEvent::BatteryUnknown, 0);
+    } else if (batteryMv_ < cfg_.criticalBatteryMv) {
+        battery_ = BatteryState::Critical;  // П-03
+        notify(LeafEvent::BatteryCritical, batteryMv_);
+    } else if (batteryMv_ < cfg_.lowBatteryMv) {
+        battery_ = BatteryState::Low;  // П-02
+        notify(LeafEvent::BatteryLow, batteryMv_);
+    } else {
+        battery_ = BatteryState::Normal;
+    }
+    return r;
+}
+
+uint8_t Leaf::batteryLevel() const {
+    if (battery_ == BatteryState::Unknown || batteryMv_ == 0) return kBatteryUnknown;
+    if (batteryMv_ <= kEmptyMv) return 1;
+    if (batteryMv_ >= kFullMv) return 254;
+    return static_cast<uint8_t>(1 + static_cast<uint32_t>(batteryMv_ - kEmptyMv) * 253 /
+                                        (kFullMv - kEmptyMv));
+}
+
+uint32_t Leaf::measurePeriodMs() const {
+    const uint32_t t = state_.measurePeriodMs();
+    return battery_ == BatteryState::Low ? t * 2 : t;
+}
+
+uint32_t Leaf::sendPeriodMs() const {
+    const uint32_t t = state_.sendPeriodMs();
+    return battery_ == BatteryState::Low ? t * 2 : t;
+}
+
+uint32_t Leaf::nowSec() { return timeSec_ + (clock_.nowMs() - baseMs_) / 1000; }
+
+bool Leaf::addMeasurement(const int32_t* values, uint16_t present) {
+    LeafMeasurement m;
+    m.time = nowSec();
+    m.flags = exact_ ? LeafMeasurement::TimeExact : 0;
+    const uint8_t n = state_.sensorCount();
+    for (uint8_t i = 0; i < n; ++i) m.value[i] = values != nullptr ? values[i] : 0;
+    m.present = static_cast<uint16_t>(present & ((1u << n) - 1));
+    return state_.push(m);
+}
+
+// t_сдвиг: номер устройства, умноженный на золотое сечение (дробная часть),
+// растянутый на период без t_дрож. Соседние номера получают далёкие сдвиги.
+uint32_t Leaf::shiftSec() const {
+    uint32_t period = sendPeriodMs() / 1000;
+    if (period == 0) period = 1;
+    const uint32_t jitter = cfg_.jitterMaxMs / 1000;
+    const uint32_t range = period > jitter ? period - jitter : 1;
+    const uint32_t frac = (static_cast<uint32_t>(cfg_.deviceId) * 40503UL) & 0xFFFF;  // 40503 = 0,618 × 2^16
+    return static_cast<uint32_t>((static_cast<uint64_t>(frac) * range) >> 16);
+}
+
+// t_дрож: своя для каждого устройства и периода. Не хранится в памяти:
+// считается из номера устройства, номера периода и номера следующего
+// пакета (он случайный после сбоя и меняется с каждой отправкой).
+uint32_t Leaf::jitterSec(uint32_t periodIndex) const {
+    const uint32_t jitter = cfg_.jitterMaxMs / 1000;
+    if (jitter == 0) return 0;
+    const uint32_t h = mix(cfg_.deviceId * 0x9E3779B1UL ^ mix(periodIndex) ^
+                           (static_cast<uint32_t>(state_.peekSeq()) << 7));
+    return h % (jitter + 1);
+}
+
+uint32_t Leaf::nextSendSec() {
+    const uint32_t last = state_.lastSendSec();
+    if (last == 0) return nowSec();  // ещё не отправлял - сразу
+    uint32_t period = sendPeriodMs() / 1000;
+    if (period == 0) period = 1;
+    const uint32_t k = last / period + 1;  // следующий период
+    return k * period + shiftSec() + jitterSec(k);
+}
+
+bool Leaf::sendDue() {
+    if (state_.count() == 0) return false;
+    if (state_.count() >= LeafState::kBufferSize - LeafState::kBufferSize / 8) return true;
+    const uint32_t last = state_.lastSendSec();
+    const uint32_t now = nowSec();
+    if (last == 0 || last > now) return true;  // не отправлял или часы ушли назад
+    return now >= nextSendSec();
+}
+
+bool Leaf::startSession() {
+    if (battery_ == BatteryState::Critical) {
+        result_ = SessionResult::BatteryCritical;  // П-03: радио не трогаем
+        return false;
+    }
+    if (state_.count() == 0) {
+        result_ = SessionResult::NothingToSend;
+        return false;
+    }
+    if (!radioOn_) {
+        if (!radio_.begin()) {
+            ++stats_.txErrors;
+            notify(LeafEvent::TxError, 0);
+            result_ = SessionResult::TxError;
+            return false;
+        }
+        radioOn_ = true;
+    }
+    const uint32_t now = nowSec();
+    state_.setLastSendSec(now != 0 ? now : 1);  // 0 значит «не отправлял»
+    ++stats_.sessions;
+    result_ = SessionResult::Running;
+    phase_ = Phase::Build;
+    return true;
+}
+
+SessionResult Leaf::runSession() {
+    if (!startSession()) return result_;
+    while (loop() == SessionResult::Running) {
+    }
+    return result_;
+}
+
+// Собрать пакет из самых старых неотправленных замеров: подряд идущие
+// с одинаковой отметкой точности времени, ровным шагом и сколько влезет.
+bool Leaf::buildPacket() {
+    const size_t n = state_.count();
+    if (n == 0) return false;
+    const uint8_t sensors = state_.sensorCount();
+    size_t fixed = kHeaderSize + kDataFixedSize;
+    size_t perSample = 0;
+    for (uint8_t s = 0; s < sensors; ++s) {
+        fixed += codeLength(state_.sensorCode(s));
+        perSample += state_.sensorWidth(s);
+    }
+    size_t maxSamples = 255;
+    if (perSample != 0 && (kMaxPacket - fixed) / perSample < maxSamples)
+        maxSamples = (kMaxPacket - fixed) / perSample;
+    if (maxSamples == 0) return false;
+
+    const LeafMeasurement& first = state_.at(0);
+    const uint16_t exactFlag = first.flags & LeafMeasurement::TimeExact;
+    uint16_t step = roundStep(measurePeriodMs() / 1000);
+    if (n >= 2) {
+        const LeafMeasurement& second = state_.at(1);
+        const uint32_t diff = second.time - first.time;
+        if ((second.flags & LeafMeasurement::TimeExact) == exactFlag && second.time >= first.time &&
+            diff >= 5 && diff < 2555)
+            step = roundStep(diff);
+    }
+    size_t k = 1;
+    while (k < n && k < maxSamples) {
+        const LeafMeasurement& m = state_.at(k);
+        if ((m.flags & LeafMeasurement::TimeExact) != exactFlag) break;
+        const uint32_t expected = first.time + static_cast<uint32_t>(k) * step;
+        const int32_t off = static_cast<int32_t>(m.time - expected);
+        if (off > static_cast<int32_t>(kGridToleranceSec) || off < -static_cast<int32_t>(kGridToleranceSec)) break;
+        ++k;
+    }
+
+    Header h;
+    h.net = cfg_.netId;
+    h.type = PacketType::Data;
+    h.role = Role::Leaf;
+    h.device = cfg_.deviceId;
+    h.seq = state_.takeSeq();
+    h.hops = cfg_.initialHops > kMaxHops ? kMaxHops : cfg_.initialHops;
+    h.flags = flags::NeedAck;
+    if (exactFlag != 0) h.flags |= flags::TimeExact;
+    if (battery_ == BatteryState::Low) h.flags |= flags::LowBattery;
+
+    // Без точного времени в пакете - «сколько секунд назад» был первый замер.
+    const uint32_t now = nowSec();
+    const uint32_t firstTime = exactFlag != 0 ? first.time : (now >= first.time ? now - first.time : 0);
+    if (!writer_.begin(h, batteryLevel(), firstTime, step, static_cast<uint8_t>(k))) return false;
+    for (uint8_t s = 0; s < sensors; ++s) {
+        for (size_t i = 0; i < k; ++i) {
+            const LeafMeasurement& m = state_.at(i);
+            values_[i] = m.value[s];
+            present_[i] = (m.present >> s) & 1u;
+        }
+        if (!writer_.addSensor(state_.sensorCode(s), state_.sensorWidth(s), values_, present_))
+            return false;
+    }
+    seq_ = h.seq;
+    packetSamples_ = k;
+    attempts_ = 0;
+    cadTries_ = 0;
+    return true;
+}
+
+void Leaf::pauseRandom(uint32_t now) {
+    const uint32_t lo = cfg_.forwardDelayMinMs;
+    const uint32_t hi = cfg_.forwardDelayMaxMs > lo ? cfg_.forwardDelayMaxMs : lo;
+    untilMs_ = now + lo + clock_.random(hi - lo + 1);
+    phase_ = Phase::Pause;
+}
+
+void Leaf::transmit(uint32_t now) {
+    ++attempts_;
+    const int rc = radio_.send(writer_.data(), writer_.size());
+    if (rc < 0) {
+        ++stats_.txErrors;
+        notify(LeafEvent::TxError, static_cast<uint32_t>(-rc));
+        retryOrGiveUp(clock_.nowMs());
+        return;
+    }
+    ++stats_.transmissions;
+    notify(LeafEvent::PacketSent, seq_);
+    // send ждёт конца передачи; t_отв считается от её конца. Отсчёт от
+    // начала плюс длительность пакета годится и для радио, которое
+    // возвращается сразу (заглушка в проверках).
+    untilMs_ = now + radio_.airTimeMs(writer_.size()) + cfg_.ackWaitMs;
+    phase_ = Phase::Listen;
+}
+
+void Leaf::retryOrGiveUp(uint32_t now) {
+    if (attempts_ < cfg_.sendAttempts) {  // В-02
+        ++stats_.retries;
+        notify(LeafEvent::Retry, static_cast<uint32_t>(attempts_) + 1);
+        cadTries_ = 0;
+        pauseRandom(now);
+        return;
+    }
+    ++stats_.noAck;
+    notify(LeafEvent::NoAck, seq_);
+    finish(SessionResult::NoAck);  // замеры остаются, уйдут в следующий раз
+}
+
+// Наше ли это подтверждение: наша сеть, адресат - мы, ответ на текущий пакет.
+bool Leaf::checkAck(const uint8_t* buf, size_t len) {
+    Header h;
+    Ack a;
+    if (!decodeAck(buf, len, h, a, nullptr, nullptr) || h.net != cfg_.netId ||
+        h.device != cfg_.deviceId || a.ackSeq != seq_) {
+        ++stats_.foreignPackets;
+        return false;
+    }
+    ++stats_.acked;
+    if (a.unixTime != 0 && (a.flags & ackflags::TimeExact) != 0) applyTime(a.unixTime);
+
+    if ((a.flags & ackflags::PathToGateway) == 0 && cfg_.keepWithoutGateway) {
+        notify(LeafEvent::NoGateway, seq_);  // В-12: оставить замеры у себя
+        finish(SessionResult::KeptNoGateway);
+        return true;
+    }
+    state_.dropOldest(packetSamples_);  // В-01
+    stats_.measurementsSent += static_cast<uint32_t>(packetSamples_);
+    notify(LeafEvent::Acked, seq_);
+    phase_ = Phase::Build;  // следующий пакет, если замеры остались (В-04)
+    return true;
+}
+
+// Подвести часы по подтверждению. Если до этого время было своё (не UNIX),
+// замеры, записанные по своим часам, переводятся на точное время, иначе
+// их время потеряет смысл. Тонкая подводка уже точных часов и пересчёт
+// при большом уходе (Т-06) - задача C4.
+void Leaf::applyTime(uint32_t unixSec) {
+    const uint32_t own = nowSec();
+    if (!exact_) {
+        const int64_t delta = static_cast<int64_t>(unixSec) - static_cast<int64_t>(own);
+        for (size_t i = 0; i < state_.count(); ++i) {
+            LeafMeasurement& m = state_.at(i);
+            if ((m.flags & LeafMeasurement::TimeExact) != 0) continue;
+            const int64_t t = static_cast<int64_t>(m.time) + delta;
+            m.time = t > 0 ? static_cast<uint32_t>(t) : 0;
+            m.flags |= LeafMeasurement::TimeExact;
+        }
+        if (state_.lastSendSec() != 0) {
+            const int64_t t = static_cast<int64_t>(state_.lastSendSec()) + delta;
+            state_.setLastSendSec(t > 0 ? static_cast<uint32_t>(t) : 1);
+        }
+    }
+    timeSec_ = unixSec;
+    baseMs_ = clock_.nowMs();
+    exact_ = true;
+    timeChanged_ = true;
+    notify(LeafEvent::TimeSet, unixSec);
+}
+
+SessionResult Leaf::finish(SessionResult r) {
+    result_ = r;
+    phase_ = Phase::Done;
+    state_.save(storage_);
+    return r;
+}
+
+SessionResult Leaf::loop() {
+    const uint32_t now = clock_.nowMs();
+    switch (phase_) {
+        case Phase::Idle:
+        case Phase::Done:
+            return result_;
+
+        case Phase::Build:
+            if (state_.count() == 0) return finish(SessionResult::Delivered);
+            if (!buildPacket()) return finish(SessionResult::NothingToSend);
+            phase_ = Phase::Cad;
+            return SessionResult::Running;
+
+        case Phase::Pause:
+            if (!due(now, untilMs_)) return SessionResult::Running;
+            phase_ = Phase::Cad;
+            return SessionResult::Running;
+
+        case Phase::Cad:
+            if (cfg_.leafCad && radio_.channelBusy() == radio_status::Busy) {  // В-05
+                ++stats_.channelBusy;
+                notify(LeafEvent::ChannelBusy, static_cast<uint32_t>(cadTries_) + 1);
+                if (++cadTries_ >= cfg_.cadAttempts) return finish(SessionResult::ChannelBusy);
+                pauseRandom(now);
+                return SessionResult::Running;
+            }
+            transmit(now);
+            return phase_ == Phase::Done ? result_ : SessionResult::Running;
+
+        case Phase::Listen: {
+            uint8_t buf[kMaxPacket];
+            for (;;) {
+                size_t len = sizeof(buf);
+                int16_t rssi = 0;
+                float snr = 0;
+                if (!radio_.receive(buf, len, rssi, snr)) break;
+                if (checkAck(buf, len)) return phase_ == Phase::Done ? result_ : SessionResult::Running;
+            }
+            if (due(now, untilMs_)) retryOrGiveUp(now);
+            return phase_ == Phase::Done ? result_ : SessionResult::Running;
+        }
+    }
+    return result_;
+}
+
+void Leaf::end() {
+    state_.save(storage_);
+    if (radioOn_) radio_.sleep();
+}
+
+}  // namespace loramesh

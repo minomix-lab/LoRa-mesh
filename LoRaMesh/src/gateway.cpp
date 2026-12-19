@@ -60,6 +60,7 @@ void Gateway::setUnixTime(uint32_t unixSec) {
     unixBase_ = unixSec;
     baseMs_ = clock_.nowMs();
     timeSet_ = true;
+    node_.setUnixTime(unixSec);  // узел кладёт это время в подтверждения листам
     if (first) {
         beaconDue_ = true;  // Т-01: маяк сразу, как только узнали время
         notify(GatewayEvent::TimeSet, static_cast<int32_t>(unixSec));

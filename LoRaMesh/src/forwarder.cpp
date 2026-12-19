@@ -167,6 +167,18 @@ bool Forwarder::sendOwn(const uint8_t* buf, size_t len, uint32_t delayMs) {
     return true;
 }
 
+bool Forwarder::cancelOwn(uint16_t device, uint16_t seq, PacketType type) {
+    bool found = false;
+    for (Entry& e : queue_) {
+        if (e.used && e.own && e.device == device && e.seq == seq &&
+            e.type == static_cast<uint8_t>(type)) {
+            e.used = false;
+            found = true;
+        }
+    }
+    return found;
+}
+
 bool Forwarder::loop() {
     const uint32_t now = clock_.nowMs();
     if (txActive_ && !due(now, txEndMs_)) return false;  // ещё передаём

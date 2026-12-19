@@ -1,8 +1,15 @@
 // Проверки сети из нескольких сетевых узлов (node.h): пакет растекается
-// по общему «эфиру» (tests/fakes.h). Запуск: tests/run_tests.bat
+// по общему «эфиру» (tests/fakes.h). Вторая часть - лист в сети: лист -
+// узел - шлюз - заглушка сервера (leaf.h, gateway.h).
+// Запуск: tests/run_tests.bat
+#include <stdio.h>
+#include <string.h>
+
 #include "check.h"
 #include "fakes.h"
 
+#include "gateway.h"
+#include "leaf.h"
 #include "node.h"
 #include "payloads.h"
 
@@ -192,6 +199,227 @@ void test_desk_check_with_far_filter() {
     TEST_ASSERT_TRUE(net.node[1]->stats().radioPackets >= 2);  // пакет 1 и передача 3
 }
 
+// --- Лист в сети ---
+
+namespace {
+
+constexpr uint32_t kServerTime = 1798000000UL;  // время заглушки сервера
+constexpr uint16_t kCodes[] = {1, 2};
+constexpr uint8_t kWidths[] = {2, 2};
+
+// Заглушка сервера: всегда на связи, всё принимает, считает пакеты.
+class FakeServer : public IServerLink {
+public:
+    int posts = 0;
+    int packets = 0;  // сколько пакетов пришло во всех POST /uplink
+    bool connected() override { return true; }
+    int postUplink(const char* json, size_t) override {
+        ++posts;
+        for (const char* p = strstr(json, "\"data\""); p != nullptr; p = strstr(p + 1, "\"data\""))
+            ++packets;
+        return 200;
+    }
+    int getDownlink(const char*, char* out, size_t cap, size_t& outLen) override {
+        outLen = static_cast<size_t>(snprintf(out, cap, "{\"packets\":[]}"));
+        return 200;
+    }
+    uint32_t serverUnixTime() override { return kServerTime; }
+    const char* name() const override { return "заглушка"; }
+};
+
+// Лист 0, сетевые узлы 1..nodes, шлюз - последний (если есть).
+struct LeafNet {
+    FakeTime t;
+    FakeMedium medium{t};
+    int nodes;
+    bool withGateway;
+    FakeClock* clock[kMax] = {};
+    FakeRadio* radio[kMax] = {};
+    Node* node[kMax] = {};
+    FakeStorage storage;
+    Leaf* leaf = nullptr;
+    FakeServer server;
+    Uplink* uplink = nullptr;
+    DownlinkParser* parser = nullptr;
+    Gateway* gw = nullptr;
+
+    LeafNet(int nodeCount, bool gateway, const Config& leafBase = Config())
+        : nodes(nodeCount), withGateway(gateway) {
+        Config lc = leafBase;
+        lc.deviceId = 50;
+        clock[0] = new FakeClock(t, 3);
+        radio[0] = new FakeRadio(medium, 0);
+        leaf = new Leaf(lc, *clock[0], *radio[0], storage);
+        for (int i = 1; i <= nodes; ++i) {
+            Config cfg;
+            cfg.deviceId = static_cast<uint16_t>(i);
+            clock[i] = new FakeClock(t, 500 + 31 * i);
+            radio[i] = new FakeRadio(medium, i);
+            node[i] = new Node(cfg, *clock[i], *radio[i]);
+            node[i]->begin();
+        }
+        if (withGateway) {
+            Config cfg;
+            cfg.deviceId = static_cast<uint16_t>(nodes);
+            uplink = new Uplink(cfg);
+            parser = new DownlinkParser();
+            gw = new Gateway(cfg, *clock[nodes], *node[nodes], server, *uplink, *parser);
+            gw->begin();
+            node[nodes]->onPacket([](const ReceivedPacket& p, void* c) {
+                static_cast<Gateway*>(c)->onReceived(p);
+            }, gw);
+        }
+    }
+    ~LeafNet() {
+        delete gw;
+        delete parser;
+        delete uplink;
+        for (int i = 1; i <= nodes; ++i) delete node[i];
+        delete leaf;
+        for (int i = 0; i <= nodes; ++i) {
+            delete radio[i];
+            delete clock[i];
+        }
+    }
+
+    void step() {
+        ++t.ms;
+        medium.tick();
+        for (int i = 1; i <= nodes; ++i) node[i]->loop();
+        if (gw != nullptr) gw->loop();
+        if (leaf->running()) leaf->loop();
+    }
+    void run(uint32_t ms) {
+        for (uint32_t k = 0; k < ms; ++k) step();
+    }
+    // Лист проснулся (время по своим часам) и сделал n замеров через минуту.
+    void wakeAndMeasure(int n) {
+        leaf->begin(100, false, ResetReason::DeepSleep);
+        leaf->setSensors(kCodes, kWidths, 2);
+        for (int i = 0; i < n; ++i) {
+            if (i > 0) t.ms += 60000;
+            const int32_t v[2] = {2200 + i, 4500 + i};
+            leaf->addMeasurement(v);
+        }
+    }
+    SessionResult session() {
+        if (!leaf->startSession()) return leaf->result();
+        for (int k = 0; k < 20000 && leaf->running(); ++k) step();
+        return leaf->result();
+    }
+    uint32_t acksSent(int i) const {
+        return node[i]->stats().leafAcks - node[i]->stats().leafAcksCancelled;
+    }
+};
+
+}  // namespace
+
+// Лист - узел - шлюз - сервер: замеры дошли до сервера и стёрты у листа,
+// время листа - от сервера через маяк и подтверждение.
+void test_leaf_node_gateway() {
+    LeafNet net(2, true);
+    net.medium.link(0, 1, -70);  // лист - узел
+    net.medium.link(1, 2, -70);  // узел - шлюз
+    net.run(3000);  // шлюз узнал время у сервера и разослал маяк
+    TEST_ASSERT_TRUE(net.node[1]->hasGatewayPath());
+    TEST_ASSERT_TRUE(net.node[1]->hasTime());
+
+    net.wakeAndMeasure(3);
+    TEST_ASSERT_TRUE(net.session() == SessionResult::Delivered);
+    net.run(5000);
+    TEST_ASSERT_EQUAL(0, net.leaf->state().count());
+    TEST_ASSERT_TRUE(net.leaf->timeExact());
+    TEST_ASSERT_TRUE(net.leaf->nowSec() >= kServerTime);
+    TEST_ASSERT_EQUAL(1, net.gw->stats().queued);
+    TEST_ASSERT_EQUAL(1, net.server.packets);
+    TEST_ASSERT_EQUAL(1, net.acksSent(1));
+    TEST_ASSERT_EQUAL(0, net.node[2]->stats().leafAcks);  // шлюз листа не слышит
+}
+
+// Подтверждение потеряно: лист повторил тот же пакет, узел ответил снова,
+// на сервер пакет попал один раз (В-08, В-11).
+void test_leaf_lost_ack() {
+    LeafNet net(2, true);
+    net.medium.link(0, 1, -70);
+    net.medium.link(1, 2, -70);
+    net.run(3000);
+    net.wakeAndMeasure(2);
+    const uint32_t forwardedBefore = net.node[1]->forwardStats().forwarded;  // маяк шлюза
+    net.medium.cut(0, 1);  // лист не слышит узел: первое подтверждение пропадёт
+    TEST_ASSERT_TRUE(net.leaf->startSession());
+    for (int k = 0; k < 20000 && net.leaf->stats().retries == 0; ++k) net.step();
+    net.medium.link(0, 1, -70);
+    for (int k = 0; k < 20000 && net.leaf->running(); ++k) net.step();
+    net.run(5000);
+    TEST_ASSERT_TRUE(net.leaf->result() == SessionResult::Delivered);
+    TEST_ASSERT_EQUAL(2, net.leaf->stats().transmissions);
+    TEST_ASSERT_EQUAL(2, net.acksSent(1));
+    // Пакет листа узел передал дальше один раз, повтор - нет.
+    TEST_ASSERT_EQUAL(forwardedBefore + 1, net.node[1]->forwardStats().forwarded);
+    TEST_ASSERT_EQUAL(1, net.gw->stats().queued);
+    TEST_ASSERT_EQUAL(1, net.server.packets);
+}
+
+// Два соседа листа слышат друг друга: ответил один, второй, услышав
+// чужое подтверждение, свой ответ отменил (Э-03).
+void test_leaf_two_neighbours_one_answers() {
+    for (int round = 0; round < 5; ++round) {  // разные сигналы и паузы
+        LeafNet net(2, false);
+        net.medium.link(0, 1, static_cast<int16_t>(-60 - 10 * round));
+        net.medium.link(0, 2, -80);
+        net.medium.link(1, 2, -70);
+        net.clock[1]->setFixedRandom(round * 7);
+        net.wakeAndMeasure(1);
+        TEST_ASSERT_TRUE(net.session() == SessionResult::KeptNoGateway);
+        net.run(3000);
+        TEST_ASSERT_EQUAL(2, net.node[1]->stats().leafAcks + net.node[2]->stats().leafAcks);
+        TEST_ASSERT_EQUAL(1, net.acksSent(1) + net.acksSent(2));
+        TEST_ASSERT_EQUAL(1, net.leaf->stats().transmissions);
+    }
+}
+
+// Шлюза в сети нет: сосед отвечает «пути к шлюзу нет», замеры остаются
+// у листа (В-12) и уходят позже, когда шлюз появился.
+void test_leaf_no_gateway_keeps() {
+    LeafNet net(1, false);
+    net.medium.link(0, 1, -70);
+    net.wakeAndMeasure(3);
+    TEST_ASSERT_TRUE(net.session() == SessionResult::KeptNoGateway);
+    TEST_ASSERT_EQUAL(3, net.leaf->state().count());
+    TEST_ASSERT_FALSE(net.node[1]->hasGatewayPath());
+
+    // Маяк шлюза: теперь путь есть, следующий сеанс стирает замеры.
+    Beacon b;
+    b.net = 1;
+    b.hops = 3;
+    b.unixTime = kServerTime;
+    uint8_t buf[kBeaconSize];
+    encodeBeacon(b, buf, sizeof(buf));
+    net.radio[1]->deliver(buf, sizeof(buf), -70);
+    net.run(1000);
+    TEST_ASSERT_TRUE(net.node[1]->hasGatewayPath());
+    TEST_ASSERT_TRUE(net.session() == SessionResult::Delivered);
+    TEST_ASSERT_EQUAL(0, net.leaf->state().count());
+
+    // Через T_мая без маяков пути снова нет.
+    net.t.ms += Config().beaconPeriodMs;
+    TEST_ASSERT_FALSE(net.node[1]->hasGatewayPath());
+}
+
+// Заряд ниже U_крит: радио листа не включалось, в эфире тихо (П-03).
+void test_leaf_low_battery_silent() {
+    Config c;
+    c.readBatteryMv = []() -> uint16_t { return 3100; };
+    LeafNet net(1, false, c);
+    net.medium.link(0, 1, -70);
+    net.wakeAndMeasure(2);
+    TEST_ASSERT_TRUE(net.session() == SessionResult::BatteryCritical);
+    net.leaf->end();
+    TEST_ASSERT_EQUAL(0, net.radio[0]->begins);
+    TEST_ASSERT_EQUAL(0, net.medium.transmissions);
+    TEST_ASSERT_EQUAL(2, net.leaf->state().count());
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_chain_each_node_sends_once);
@@ -200,5 +428,10 @@ int main() {
     RUN_TEST(test_airtime_exhausted_defers);
     RUN_TEST(test_collision_other_path);
     RUN_TEST(test_desk_check_with_far_filter);
+    RUN_TEST(test_leaf_node_gateway);
+    RUN_TEST(test_leaf_lost_ack);
+    RUN_TEST(test_leaf_two_neighbours_one_answers);
+    RUN_TEST(test_leaf_no_gateway_keeps);
+    RUN_TEST(test_leaf_low_battery_silent);
     return UNITY_END();
 }

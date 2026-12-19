@@ -83,6 +83,9 @@ public:
     bool full() const { return d_.count == kBufferSize; }
     // i-й замер, 0 - самый старый. i должно быть меньше count().
     const LeafMeasurement& at(size_t i) const;
+    // То же для правки: сеанс листа переводит время замеров на точное,
+    // когда узнаёт его из подтверждения.
+    LeafMeasurement& at(size_t i) { return d_.buf[(d_.head + i) % kBufferSize]; }
     // Стереть n самых старых замеров (отправлены и подтверждены).
     void dropOldest(size_t n);
     // Сколько замеров потеряно из-за переполнения буфера (до 2^32 - 1).

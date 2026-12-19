@@ -1,0 +1,216 @@
+// Сеанс связи листа (заметки «Алгоритмы работы узлов», раздел «Лист»,
+// и «Полные схемы работы узлов», схема 2).
+//
+// Лист живёт вспышками: проснулся, замерил, если пора - отправил, уснул.
+// Этот файл - всё, что лист делает между пробуждением и сном, кроме самого
+// сна и чтения датчиков (их делает скетч, C3):
+//   1. begin: загрузить память во сне (leaf_state.h), узнать заряд:
+//      ниже U_крит или перезагрузка из-за просадки - радио не включать
+//      (П-03, П-06), ниже U_низ - отметка «батарея садится» и периоды
+//      вдвое длиннее (П-02), функции заряда нет - «неизвестен» (П-04);
+//   2. addMeasurement: замер в буфер (самый старый вытесняется, В-03);
+//   3. sendDue: пора ли отправлять - время следующей отправки (Э-06) или
+//      буфер почти полон;
+//   4. startSession + loop: собрать пакеты из неотправленных замеров
+//      (не влезли в один - несколько, В-04), проверить канал (если
+//      leafCad, В-05), отправить, слушать t_отв; нет ответа - случайная
+//      пауза и снова, всего N_попыт попыток (В-02); подтверждение -
+//      подвести часы и стереть отправленные замеры, если у соседа есть
+//      путь к шлюзу или keepWithoutGateway выключен (В-01, В-12);
+//   5. end: сохранить память, усыпить радио.
+//
+// Подтверждение листу (payloads.h): в заголовке номер устройства - номер
+// листа-адресата, внутри - номер пакета листа, на который это ответ
+// (так отвечает node.cpp). Лист принимает только такое подтверждение.
+//
+// Время: скетч при пробуждении сообщает, сколько сейчас секунд по его
+// часам и точное ли это время (UNIX). Подтверждение с точным временем
+// подводит часы листа; замеры, записанные по своим часам, переводятся
+// на точное время. После сеанса скетч берёт nowSec() и, если
+// timeChanged(), ставит свои часы (на ESP32 - часы, идущие во сне).
+//
+// Файл без Arduino.h и без динамической памяти; время, радио и память -
+// только через platform.h. Проверяется на компьютере (tests/test_leaf.cpp).
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "config.h"
+#include "leaf_state.h"
+#include "packet.h"
+#include "platform.h"
+
+namespace loramesh {
+
+// Почему плата запустилась (скетч узнаёт у ESP32 и передаёт в begin).
+enum class ResetReason : uint8_t {
+    PowerOn,    // включили питание или нажали сброс
+    DeepSleep,  // проснулась после глубокого сна (обычный случай листа)
+    Brownout,   // перезагрузка из-за просадки напряжения (П-06)
+    Other,      // всё остальное (сбой программы, сторожевой таймер...)
+};
+
+// Что известно о заряде батареи.
+enum class BatteryState : uint8_t {
+    Normal,    // в норме
+    Low,       // ниже U_низ: отметка «батарея садится» (П-02)
+    Critical,  // ниже U_крит или просадка: радио не включать (П-03, П-06)
+    Unknown,   // функции заряда нет или она вернула 0 (П-04)
+};
+
+// Чем закончился сеанс.
+enum class SessionResult : uint8_t {
+    Running,          // ещё идёт: звать loop() дальше
+    Delivered,        // все замеры отправлены, подтверждены и стёрты (В-01)
+    KeptNoGateway,    // подтвердили, но пути к шлюзу нет - замеры оставлены (В-12)
+    NoAck,            // никто не подтвердил за N_попыт попыток (В-02)
+    ChannelBusy,      // канал занят N_CAD раз подряд - отложено до следующего раза (В-05)
+    TxError,          // радио не включилось или не смогло передать
+    BatteryCritical,  // заряд ниже U_крит - радио не включалось (П-03)
+    NothingToSend,    // буфер пуст
+};
+
+// События листа - для печати в скетче. detail - число к событию.
+enum class LeafEvent : uint8_t {
+    BatteryUnknown,   // функции заряда нет: защита П-03 не работает (П-04)
+    BatteryLow,       // заряд ниже U_низ (detail - мВ)
+    BatteryCritical,  // заряд ниже U_крит, радио не включаем (detail - мВ, 0 - просадка)
+    PacketSent,       // пакет передан (detail - номер пакета)
+    ChannelBusy,      // канал занят (detail - номер проверки подряд)
+    Retry,            // ответа нет, пробуем снова (detail - номер попытки)
+    Acked,            // подтверждение получено, замеры стёрты (detail - номер пакета)
+    NoGateway,        // подтвердили, но пути к шлюзу нет (detail - номер пакета)
+    NoAck,            // никто не подтвердил (detail - номер пакета)
+    TxError,          // радио не смогло передать
+    TimeSet,          // часы подведены по подтверждению (detail - UNIX-время)
+};
+
+class Leaf {
+public:
+    struct Stats {
+        uint32_t sessions = 0;          // начато сеансов
+        uint32_t transmissions = 0;     // передач (с повторами)
+        uint32_t retries = 0;           // повторов из-за молчания соседей
+        uint32_t acked = 0;             // получено подтверждений
+        uint32_t noAck = 0;             // пакетов, которые никто не подтвердил
+        uint32_t channelBusy = 0;       // раз канал был занят
+        uint32_t txErrors = 0;          // ошибок радио
+        uint32_t measurementsSent = 0;  // замеров отправлено и стёрто
+        uint32_t foreignPackets = 0;    // услышано чужих пакетов за ожидание
+    };
+
+    using Listener = void (*)(LeafEvent ev, uint32_t detail, void* ctx);
+
+    Leaf(const Config& cfg, IClock& clock, IRadio& radio, IStorage& storage);
+
+    // Пробуждение. nowSec - сейчас по часам скетча, timeExact - это точное
+    // UNIX-время (иначе - секунды по своим часам). reason - причина запуска.
+    // Загружает память во сне и узнаёт заряд (функция cfg.readBatteryMv).
+    LeafState::LoadResult begin(uint32_t nowSec, bool timeExact, ResetReason reason);
+
+    // Датчики листа (коды и ширины значений, до Config::leafSensors).
+    bool setSensors(const uint16_t* codes, const uint8_t* widths, uint8_t count) {
+        return state_.setSensors(codes, widths, count);
+    }
+    // Замер: значения всех датчиков по порядку setSensors. Бит i в present
+    // = 0 - i-й датчик не ответил, «нет значения» (В-19).
+    // false - буфер был полон и самый старый замер вытеснен (В-03).
+    bool addMeasurement(const int32_t* values, uint16_t present = 0xFFFF);
+
+    // Пора ли отправлять: есть замеры и наступило время следующей отправки
+    // (или лист ещё ни разу не отправлял), или буфер почти полон.
+    bool sendDue();
+    // Когда следующая отправка, секунды по часам листа (Э-06):
+    // начало периода T_отпр, следующего за прошлой отправкой, + личный
+    // сдвиг t_сдвиг (от номера устройства) + случайная добавка t_дрож.
+    uint32_t nextSendSec();
+
+    // Начать сеанс. false - не начат, причина в result(): BatteryCritical
+    // (радио при этом не трогается), NothingToSend или TxError.
+    bool startSession();
+    // Шаг сеанса: звать, пока возвращает Running.
+    SessionResult loop();
+    // Сеанс целиком (ждёт сам, по часам IClock). На плате - вместо
+    // startSession и loop; в проверках не годится: время там стоит.
+    SessionResult runSession();
+    bool running() const { return phase_ != Phase::Idle && phase_ != Phase::Done; }
+    SessionResult result() const { return result_; }
+
+    // Перед сном: сохранить память и усыпить радио (если включалось).
+    void end();
+
+    // --- Время ---
+    uint32_t nowSec();                  // сейчас по часам листа
+    bool timeExact() const { return exact_; }
+    bool timeChanged() const { return timeChanged_; }  // подвели за это пробуждение
+
+    // --- Заряд ---
+    BatteryState battery() const { return battery_; }
+    uint16_t batteryMv() const { return batteryMv_; }  // 0 - неизвестен
+    // Заряд в пакете: 1-254, 255 - неизвестен (формат пакета).
+    uint8_t batteryLevel() const;
+
+    // --- Периоды с учётом заряда (П-02: при низком - вдвое длиннее) ---
+    uint32_t measurePeriodMs() const;  // T_зам
+    uint32_t sendPeriodMs() const;     // T_отпр
+    // Личный сдвиг внутри периода отправки, секунды (Э-06).
+    uint32_t shiftSec() const;
+
+    void setListener(Listener fn, void* ctx = nullptr) { listener_ = fn; listenerCtx_ = ctx; }
+    const Stats& stats() const { return stats_; }
+    LeafState& state() { return state_; }
+    const Config& config() const { return cfg_; }
+
+private:
+    enum class Phase : uint8_t { Idle, Build, Pause, Cad, Listen, Done };
+
+    void notify(LeafEvent ev, uint32_t detail) {
+        if (listener_ != nullptr) listener_(ev, detail, listenerCtx_);
+    }
+    bool buildPacket();
+    void transmit(uint32_t now);
+    void retryOrGiveUp(uint32_t now);
+    void pauseRandom(uint32_t now);
+    bool checkAck(const uint8_t* buf, size_t len);
+    void applyTime(uint32_t unixSec);
+    SessionResult finish(SessionResult r);
+    uint32_t jitterSec(uint32_t period) const;
+    static bool due(uint32_t now, uint32_t at) { return static_cast<int32_t>(now - at) >= 0; }
+
+    Config cfg_;
+    IClock& clock_;
+    IRadio& radio_;
+    IStorage& storage_;
+    LeafState state_;
+    Stats stats_;
+
+    // Часы листа: timeSec_ секунд в момент baseMs_.
+    uint32_t timeSec_ = 0;
+    uint32_t baseMs_ = 0;
+    bool exact_ = false;
+    bool timeChanged_ = false;
+
+    BatteryState battery_ = BatteryState::Unknown;
+    uint16_t batteryMv_ = 0;
+    bool radioOn_ = false;
+
+    // Текущий сеанс.
+    Phase phase_ = Phase::Idle;
+    SessionResult result_ = SessionResult::NothingToSend;
+    DataPacketWriter writer_;  // собранный пакет: повторы шлют те же байты
+    uint16_t seq_ = 0;         // его номер
+    size_t packetSamples_ = 0; // сколько замеров в нём
+    uint8_t attempts_ = 0;     // сколько раз передан
+    uint8_t cadTries_ = 0;     // сколько раз подряд канал был занят
+    uint32_t untilMs_ = 0;     // конец паузы или ожидания ответа
+
+    // Место для сборки пакета: значения одного датчика по замерам.
+    int32_t values_[255] = {};
+    bool present_[255] = {};
+
+    Listener listener_ = nullptr;
+    void* listenerCtx_ = nullptr;
+};
+
+}  // namespace loramesh

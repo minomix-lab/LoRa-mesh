@@ -174,9 +174,17 @@ def encode_command(net, role, device, seq, hops, target, cmd_id, ttl_min, code, 
     return pkt
 
 
+def is_no_value(raw, width):
+    """Отметка «нет значения» (датчик не ответил, В-19): все байты значения
+    равны 0xFF (packet.h, noValueRaw)."""
+    return raw == (1 << (8 * width)) - 1
+
+
 def sensor_value(code, raw):
-    """Сырое значение -> (число, текст по-русски)."""
+    """Сырое значение -> (число, текст по-русски); «нет значения» -> (None, ...)."""
     name, width, signed, div, digits, unit = SENSORS[code]
+    if is_no_value(raw, width):
+        return None, f"{name} нет значения"
     if signed and raw >= 1 << (8 * width - 1):
         raw -= 1 << (8 * width)
     value = raw / div

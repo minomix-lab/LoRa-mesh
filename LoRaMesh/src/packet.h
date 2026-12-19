@@ -84,6 +84,18 @@ constexpr size_t kDataFixedSize = 8;
 constexpr uint8_t kBatteryMains = 0;     // питание от сети
 constexpr uint8_t kBatteryUnknown = 255; // заряд неизвестен
 
+// Отметка «нет значения» (датчик не ответил, В-19): значение из одних
+// единиц во всех его байтах - 0xFF, 0xFFFF, 0xFFFFFF или 0xFFFFFFFF.
+// Так же отмечают пропуск в метеорологическом формате BUFR. Настоящее
+// значение, которое случайно совпало с отметкой (у датчика со знаком это
+// -1, у датчика без знака - самое большое число), записывается на единицу
+// младшего разряда меньше: например, -0,01 °C уходит как -0,02 °C.
+constexpr uint32_t noValueRaw(uint8_t width) {
+    return width >= 4 ? 0xFFFFFFFFUL : ((1UL << (8 * width)) - 1);
+}
+// Сырое значение из пакета - это отметка «нет значения»?
+constexpr bool isNoValue(uint32_t raw, uint8_t width) { return raw == noValueRaw(width); }
+
 class DataPacketWriter {
 public:
     // Начинает пакет. periodSec округляется до шага 10 с (10-2550 с).
@@ -93,8 +105,11 @@ public:
 
     // Добавляет датчик: код и samples значений по width байт (1-4).
     // Отрицательные значения записываются в дополнительном коде.
+    // present (если не nullptr) - есть ли i-е значение; где false, в пакет
+    // идёт отметка «нет значения» (noValueRaw).
     // false - не влезло; пакет при этом не портится.
-    bool addSensor(uint16_t code, uint8_t width, const int32_t* values);
+    bool addSensor(uint16_t code, uint8_t width, const int32_t* values,
+                   const bool* present = nullptr);
 
     const uint8_t* data() const { return buf_; }
     size_t size() const { return len_; }
