@@ -2,8 +2,10 @@
 // #include <LoRaMesh.h>
 #pragma once
 
+#include "airtime.h"
 #include "config.h"
 #include "dedup.h"
+#include "forwarder.h"
 #include "packet.h"
 #include "payloads.h"
 #include "platform.h"
