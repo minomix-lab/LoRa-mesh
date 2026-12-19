@@ -10,12 +10,16 @@
 #include "config.h"
 #include "dedup.h"
 #include "forwarder.h"
+#include "gateway.h"
 #include "node.h"
 #include "packet.h"
 #include "payloads.h"
 #include "platform.h"
 #include "platform_esp.h"  // только на плате
 #include "radio_sx1262.h"  // только на плате
+#include "gateway_net.h"   // только на плате
+#include "leaf_state.h"
+#include "uplink.h"
 
 #ifdef ARDUINO
 

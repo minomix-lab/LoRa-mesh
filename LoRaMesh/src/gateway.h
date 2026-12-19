@@ -139,4 +139,8 @@ private:
 // дело сети, на сервер не идут.
 bool goesToServer(PacketType type);
 
+// Разбор заголовка HTTP Date ("Sat, 19 Dec 2026 21:00:00 GMT") в UNIX-время
+// (Т-02: время из ответа сервера). 0 - не разобрали.
+uint32_t parseHttpDate(const char* s);
+
 }  // namespace loramesh

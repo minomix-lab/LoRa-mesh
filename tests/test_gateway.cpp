@@ -279,6 +279,14 @@ void test_only_server_types() {
     TEST_ASSERT_FALSE(goesToServer(PacketType::TimeRequest));
 }
 
+// Т-02: время из заголовка Date ответа сервера.
+void test_http_date() {
+    TEST_ASSERT_EQUAL_UINT32(1797714000UL, parseHttpDate("Sat, 19 Dec 2026 21:00:00 GMT"));
+    TEST_ASSERT_EQUAL_UINT32(1835395201UL, parseHttpDate("Tue, 29 Feb 2028 00:00:01 GMT"));
+    TEST_ASSERT_EQUAL_UINT32(0, parseHttpDate("вчера"));
+    TEST_ASSERT_EQUAL_UINT32(0, parseHttpDate("Sat, 19 Xyz 2026 21:00:00 GMT"));
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_packet_reaches_server);
@@ -290,5 +298,6 @@ int main() {
     RUN_TEST(test_time_from_server_and_beacon);
     RUN_TEST(test_ntp_wins_over_server_time);
     RUN_TEST(test_only_server_types);
+    RUN_TEST(test_http_date);
     return UNITY_END();
 }

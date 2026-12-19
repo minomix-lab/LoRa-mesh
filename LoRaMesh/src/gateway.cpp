@@ -1,6 +1,40 @@
 #include "gateway.h"
 
+#include <stdio.h>
+#include <string.h>
+
 namespace loramesh {
+
+namespace {
+
+// Дней от 1970-01-01 до даты (алгоритм Говарда Хиннанта «days_from_civil»,
+// общественное достояние).
+int32_t daysFromCivil(int32_t y, uint32_t m, uint32_t d) {
+    y -= m <= 2;
+    const int32_t era = (y >= 0 ? y : y - 399) / 400;
+    const uint32_t yoe = static_cast<uint32_t>(y - era * 400);
+    const uint32_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const uint32_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + static_cast<int32_t>(doe) - 719468;
+}
+
+}  // namespace
+
+uint32_t parseHttpDate(const char* s) {
+    // "Sat, 19 Dec 2026 21:00:00 GMT"
+    static const char* kMonths = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    const char* comma = strchr(s, ',');
+    if (comma == nullptr) return 0;
+    int day = 0, year = 0, hh = 0, mm = 0, ss = 0;
+    char mon[4] = {};
+    if (sscanf(comma + 1, " %d %3s %d %d:%d:%d", &day, mon, &year, &hh, &mm, &ss) != 6) return 0;
+    const char* found = strstr(kMonths, mon);
+    if (found == nullptr || strlen(mon) != 3) return 0;
+    const uint32_t month = static_cast<uint32_t>((found - kMonths) / 3 + 1);
+    const int32_t days = daysFromCivil(year, month, static_cast<uint32_t>(day));
+    if (days < 0) return 0;
+    return static_cast<uint32_t>(days) * 86400UL + hh * 3600UL + mm * 60UL + ss;
+}
 
 bool goesToServer(PacketType type) {
     return type == PacketType::Data || type == PacketType::CommandResult ||
