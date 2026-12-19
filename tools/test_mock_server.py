@@ -1,0 +1,300 @@
+"""Проверки заглушки сервера. Запуск из папки Mesh:
+    python -B -m unittest discover -s tools -p "test_*.py" -v
+"""
+import base64
+import json
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import mock_server as ms
+
+# Пример из tests/test_packet.cpp: 3 датчика по 2 байта, 5 замеров = 48 байт.
+# Байты выписаны вручную по формату, а не собраны заглушкой.
+EXAMPLE_48 = bytes.fromhex(
+    "07 02 34 12 EF BE 35"   # сеть 7, замеры от листа, устройство 0x1234, пакет 0xBEEF, отметки, 5 прыжков
+    "C8 20 04 25 6B 06 05 03"  # заряд 200, время 1797588000, шаг 60 с, 5 замеров, 3 датчика
+    "01 29 09 2E 09 2C 09 88 FF 00 00"  # температура 2345, 2350, 2348, -120, 0
+    "02 7C 15 86 15 90 15 9A 15 A4 15"  # влажность 5500 ... 5540
+    "03 94 27 93 27 92 27 91 27 90 27"  # давление 10132 ... 10128
+)
+T0 = 1797588000.0  # 2026-12-18 10:00:00 UTC
+
+
+def b64(data):
+    return base64.b64encode(data).decode()
+
+
+def uplink_body(*packets):
+    return {"gateway": 1, "packets": [
+        {"received_at": "2026-12-18T10:05:00Z", "rssi": -87, "snr": 7.5, "data": b64(p)} for p in packets]}
+
+
+def result_packet(device, seq, cmd_id, status=ms.STATUS_DONE, data=b""):
+    return (ms.encode_header(1, ms.TYPE_RESULT, ms.ROLE_LEAF, device, seq, 3)
+            + ms.put16(cmd_id) + bytes((status, len(data))) + data)
+
+
+def quiet_server(**kw):
+    lines = []
+    core = ms.MockServer(first_id=5, out=lines.append, **kw)
+    return core, lines
+
+
+class PacketFormat(unittest.TestCase):
+    def test_example_48_bytes(self):
+        self.assertEqual(48, len(EXAMPLE_48))
+        d = ms.decode_data(EXAMPLE_48)
+        h = d["header"]
+        self.assertEqual((7, ms.TYPE_DATA, ms.ROLE_LEAF, 0x1234, 0xBEEF, 5), (
+            h["net"], h["type"], h["role"], h["device"], h["seq"], h["hops"]))
+        self.assertEqual(ms.FLAG_NEED_ACK | ms.FLAG_TIME_EXACT, h["flags"])
+        self.assertEqual((200, 1797588000, 60, 5), (d["battery"], d["first_time"], d["period"], d["samples"]))
+        codes = [c for c, _ in d["sensors"]]
+        self.assertEqual([1, 2, 3], codes)
+        temps = [ms.sensor_value(1, r)[0] for r in d["sensors"][0][1]]
+        self.assertEqual([23.45, 23.50, 23.48, -1.20, 0.0], temps)
+        self.assertEqual("температура 23,45 °C", ms.sensor_value(1, d["sensors"][0][1][0])[1])
+        self.assertEqual("влажность 55,40 %", ms.sensor_value(2, d["sensors"][1][1][4])[1])
+        self.assertEqual("давление 1012,8 гПа", ms.sensor_value(3, d["sensors"][2][1][4])[1])
+
+    def test_damaged_data_rejected(self):
+        with self.assertRaises(ms.PacketError):
+            ms.decode_data(EXAMPLE_48[:-1])           # оборван
+        with self.assertRaises(ms.PacketError):
+            ms.decode_data(EXAMPLE_48 + b"\x00")      # лишний байт
+        unknown = bytearray(EXAMPLE_48)
+        unknown[15] = 50                              # код, которого сервер не знает
+        with self.assertRaises(ms.PacketError):
+            ms.decode_data(bytes(unknown))
+
+    def test_codes_one_or_two_bytes(self):
+        self.assertEqual(b"\x7f", ms.write_code(127))
+        self.assertEqual(b"\x80\x80", ms.write_code(128))
+        self.assertEqual(b"\x83\xe8", ms.write_code(1000))
+        self.assertEqual((1000, 2), ms.read_code(b"\x83\xe8", 0))
+        with self.assertRaises(ValueError):
+            ms.write_code(32768)
+
+    def test_command_bytes_like_payloads(self):
+        # То же, что test_command_roundtrip в tests/test_payloads.cpp.
+        pkt = ms.encode_command(7, ms.ROLE_NODE, 0x0102, 300, 0, 0x0A0B, 0x1234, 60,
+                                ms.CMD_SEND_PERIOD, bytes((0x2C, 0x01)))
+        self.assertEqual(bytes.fromhex("07 14 02 01 2C 01 00"), pkt[:7])
+        self.assertEqual(bytes((0x0B, 0x0A, 0x34, 0x12, 60, 2, 2, 0x2C, 0x01)), pkt[7:])
+        # Длинный код без значения, всем: 7 + 8 байт.
+        pkt = ms.encode_command(7, ms.ROLE_NODE, 0x0102, 300, 0, ms.BROADCAST, 1, 0, 1000)
+        self.assertEqual(15, len(pkt))
+        self.assertEqual(bytes.fromhex("FF FF 01 00 00 83 E8 00"), pkt[7:])
+
+
+class Uplink(unittest.TestCase):
+    def test_prints_values_in_russian(self):
+        core, lines = quiet_server()
+        code, ans = core.uplink(uplink_body(EXAMPLE_48), T0)
+        self.assertEqual((200, {"accepted": 1, "duplicates": 0, "bad": 0}), (code, ans))
+        text = lines[-1]
+        self.assertTrue(text.startswith("устройство 4660, пакет 48879"), text)
+        self.assertIn("температура 23,45 °C", text)
+        self.assertIn("температура -1,20 °C", text)
+        self.assertIn("RSSI -87", text)
+        self.assertEqual(5, len(core.rows))
+
+    def test_duplicate_dropped_then_forgotten(self):
+        core, lines = quiet_server(dedup=1800)
+        core.uplink(uplink_body(EXAMPLE_48), T0)
+        code, ans = core.uplink(uplink_body(EXAMPLE_48), T0 + 60)  # второй шлюз или повтор
+        self.assertEqual({"accepted": 0, "duplicates": 1, "bad": 0}, ans)
+        self.assertIn("повтор", lines[-1])
+        self.assertEqual(5, len(core.rows))
+        _, ans = core.uplink(uplink_body(EXAMPLE_48), T0 + 1801)   # через 30 минут - уже новый
+        self.assertEqual(1, ans["accepted"])
+
+    def test_bad_input(self):
+        core, _ = quiet_server()
+        self.assertEqual(400, core.uplink({"gateway": 1}, T0)[0])
+        self.assertEqual(400, core.uplink([1, 2], T0)[0])
+        body = {"gateway": 1, "packets": [{"data": "не base64!"}, {"data": b64(b"\x01\x02")},
+                                          {"rssi": -50}, {"data": b64(EXAMPLE_48[:-1])}]}
+        code, ans = core.uplink(body, T0)
+        self.assertEqual((200, 4), (code, ans["bad"]))
+
+    def test_inexact_time_counted_from_received_at(self):
+        pkt = bytearray(EXAMPLE_48)
+        pkt[6] = 0x05                          # отметки сняты: время не точное
+        pkt[8:12] = (300).to_bytes(4, "little")  # первый замер 300 с назад
+        core, _ = quiet_server()
+        core.uplink(uplink_body(bytes(pkt)), T0)
+        received = ms.parse_time("2026-12-18T10:05:00Z", 0)
+        self.assertEqual(ms.stamp(received - 300), core.rows[0]["time"])
+        self.assertFalse(core.rows[0]["exact"])
+
+
+class Commands(unittest.TestCase):
+    def test_queue_and_bytes(self):
+        core, _ = quiet_server(net=1, hops=4, retry=1800)
+        self.assertEqual(5, core.queue_command(1, "period", T0, value=300))
+        self.assertEqual(6, core.queue_command(2, "sensor", T0, code=1000, on=False))
+        self.assertEqual(7, core.queue_command(3, "poll", T0))
+        out = core.downlink([], T0)
+        self.assertEqual([5, 6, 7], [p["id"] for p in out["packets"]])
+        p = base64.b64decode(out["packets"][0]["data"])
+        self.assertEqual(1, p[0])
+        self.assertEqual((ms.ROLE_GATEWAY << 4) | ms.TYPE_COMMAND, p[1])
+        self.assertEqual(4, p[6] & 0x0F)
+        # адресат 1, команда 5, хранить 30 мин, код 2, длина 2, 300 с
+        self.assertEqual(bytes((1, 0, 5, 0, 30, 2, 2, 0x2C, 0x01)), p[7:])
+        p = base64.b64decode(out["packets"][1]["data"])
+        self.assertEqual(bytes((2, 0, 6, 0, 30, 3, 3, 0x83, 0xE8, 0)), p[7:])
+        p = base64.b64decode(out["packets"][2]["data"])
+        self.assertEqual(bytes((3, 0, 7, 0, 30, 4, 0)), p[7:])
+
+    def test_bad_command_values(self):
+        core, _ = quiet_server()
+        for kw in ({"value": 0}, {"value": "300"}, {}):
+            with self.assertRaises(ValueError):
+                core.queue_command(1, "period", T0, **kw)
+        with self.assertRaises(ValueError):
+            core.queue_command(1, "sensor", T0, code=1, on="да")
+        with self.assertRaises(ValueError):
+            core.queue_command(70000, "poll", T0)
+        with self.assertRaises(ValueError):
+            core.queue_command(1, "fly", T0)
+
+    def test_retry_until_result(self):
+        core, lines = quiet_server(retry=1800)
+        core.queue_command(1, "status", T0)
+        first = core.downlink([], T0)["packets"]
+        self.assertEqual(1, len(first))
+        self.assertEqual([], core.downlink([(5, "sent")], T0 + 30)["packets"])  # не раньше срока
+        self.assertEqual("sent", core.commands[5]["state"])
+        again = core.downlink([], T0 + 1800)["packets"]
+        self.assertEqual([5], [p["id"] for p in again])  # тот же номер команды
+        b1, b2 = (base64.b64decode(x[0]["data"]) for x in (first, again))
+        self.assertNotEqual(b1[4:6], b2[4:6])            # но новый номер пакета
+        self.assertEqual(b1[7:], b2[7:])
+        self.assertIn("повторяю", "\n".join(lines))
+        core.uplink(uplink_body(result_packet(1, 18, 5)), T0 + 1900)
+        self.assertEqual("done", core.commands[5]["state"])
+        self.assertEqual([], core.downlink([], T0 + 9999)["packets"])  # выполненную не повторяем
+        self.assertIn("команда 5 выполнена", lines[-1])
+
+    def test_rejected_by_gateway_and_device(self):
+        core, _ = quiet_server()
+        core.queue_command(1, "poll", T0)
+        core.queue_command(1, "reboot", T0)
+        core.downlink([], T0)
+        core.downlink([(5, "rejected")], T0 + 30)
+        self.assertEqual("rejected", core.commands[5]["state"])
+        core.uplink(uplink_body(result_packet(1, 19, 6, ms.STATUS_UNKNOWN)), T0 + 40)
+        self.assertEqual("rejected", core.commands[6]["state"])
+        self.assertEqual([], core.downlink([], T0 + 9999)["packets"])
+
+    def test_busy_keeps_retrying_and_cancel(self):
+        core, _ = quiet_server(retry=60)
+        core.queue_command(1, "poll", T0)
+        core.downlink([], T0)
+        core.uplink(uplink_body(result_packet(1, 20, 5, ms.STATUS_BUSY)), T0 + 10)
+        self.assertEqual("waiting", core.commands[5]["state"])
+        self.assertEqual(1, len(core.downlink([], T0 + 60)["packets"]))
+        self.assertTrue(core.cancel(5, T0 + 70))
+        self.assertEqual([], core.downlink([], T0 + 999)["packets"])
+
+    def test_console(self):
+        core, _ = quiet_server()
+        self.assertEqual("", ms.console_command(core, "cmd 1 period 600", T0))
+        self.assertEqual("", ms.console_command(core, "cmd 1 sensor 2 off", T0))
+        self.assertEqual("", ms.console_command(core, "cmd 1 poll", T0))
+        self.assertEqual("", ms.console_command(core, "cmd 1 status", T0))
+        self.assertIn("не понял", ms.console_command(core, "cmd 1 sensor 2 maybe", T0))
+        self.assertIn("ошибка", ms.console_command(core, "cmd 1 period 0", T0))
+        self.assertIsNone(ms.console_command(core, "quit", T0))
+        listing = ms.console_command(core, "list", T0)
+        self.assertIn("5: устройство 1, сменить период отправки: 600 с - ждёт", listing)
+        self.assertIn("выключить датчик 2 (влажность)", listing)
+        self.assertEqual(4, len(core.commands))
+
+    def test_gateway_online(self):
+        core, _ = quiet_server(poll=30)
+        self.assertIsNone(core.state(T0)["gateway"]["last_poll_ago"])
+        core.downlink([], T0)
+        self.assertTrue(core.state(T0 + 60)["gateway"]["online"])
+        g = core.state(T0 + 61)["gateway"]
+        self.assertFalse(g["online"])
+        self.assertEqual(61, g["last_poll_ago"])
+
+
+class OverHttp(unittest.TestCase):
+    """Настоящий сервер на свободном порту: запросы как от шлюза и от панели."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.core = ms.MockServer(first_id=100, out=lambda s: None)
+        cls.server = ms.make_server("127.0.0.1", 0, cls.core)
+        cls.base = f"http://127.0.0.1:{cls.server.server_port}"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def request(self, path, data=None, ctype="application/json"):
+        body = None if data is None else (data if isinstance(data, bytes) else json.dumps(data).encode())
+        req = urllib.request.Request(self.base + path, data=body)
+        if body is not None:
+            req.add_header("Content-Type", ctype)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, r.headers.get_content_type(), r.read()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.headers.get_content_type(), e.read()
+
+    def test_uplink_example_file(self):
+        example = (Path(__file__).resolve().parent / "example_uplink.json").read_bytes()
+        code, _, body = self.request("/uplink", example)
+        self.assertEqual(200, code)
+        ans = json.loads(body)
+        self.assertEqual(0, ans["bad"])
+        self.assertEqual(2, ans["accepted"] + ans["duplicates"])
+        # curl -d без заголовка шлёт form-urlencoded: тоже принимаем
+        code, _, _ = self.request("/uplink", example, "application/x-www-form-urlencoded")
+        self.assertEqual(200, code)
+
+    def test_panel_and_api(self):
+        code, ctype, body = self.request("/")
+        self.assertEqual((200, "text/html"), (code, ctype))
+        self.assertIn("заглушка сервера", body.decode("utf-8"))
+        self.assertEqual(200, self.request("/app.js")[0])
+        self.assertEqual(404, self.request("/../mock_server.py")[0])
+        code, _, body = self.request("/api/command", {"device": 1, "kind": "period", "value": 120})
+        self.assertEqual(200, code)
+        cmd_id = json.loads(body)["id"]
+        self.assertEqual(415, self.request("/api/command", b'{"device":1,"kind":"poll"}', "text/plain")[0])
+        self.assertEqual(400, self.request("/api/command", {"device": 1, "kind": "fly"})[0])
+        code, _, body = self.request("/downlink")
+        self.assertIn(cmd_id, [p["id"] for p in json.loads(body)["packets"]])
+        code, _, body = self.request(f"/downlink?gateway=1&sent={cmd_id}")
+        self.assertEqual(200, code)
+        state = json.loads(self.request("/api/state")[2])
+        mine = [c for c in state["commands"] if c["id"] == cmd_id][0]
+        self.assertEqual("отправлена шлюзом", mine["state_text"])
+        self.assertTrue(state["gateway"]["online"])
+        self.assertEqual(400, self.request("/downlink?sent=abc")[0])
+
+    def test_downlink_post_reports(self):
+        code, _, body = self.request("/api/command", {"device": 2, "kind": "status"})
+        cmd_id = json.loads(body)["id"]
+        self.request("/downlink")
+        code, _, _ = self.request("/downlink", {"gateway": 1, "reports": [{"id": cmd_id, "status": "rejected"}]})
+        self.assertEqual(200, code)
+        self.assertEqual("rejected", self.core.commands[cmd_id]["state"])
+        self.assertEqual(400, self.request("/downlink", {"reports": [{"id": "x"}]})[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

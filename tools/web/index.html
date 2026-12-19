@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LoRaMesh - заглушка сервера</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>LoRaMesh - заглушка сервера</h1>
+  <div id="gateway" class="badge off">нет связи с панелью</div>
+</header>
+
+<main>
+  <section>
+    <h2>Команда устройству</h2>
+    <form id="command">
+      <label>Устройство
+        <input id="device" type="number" min="0" max="65535" value="1" required>
+      </label>
+      <label>Команда
+        <select id="kind">
+          <option value="period">сменить период отправки</option>
+          <option value="measure">сменить период замеров</option>
+          <option value="sensor">включить или выключить датчик</option>
+          <option value="poll">опросить датчики сейчас</option>
+          <option value="status">прислать состояние</option>
+          <option value="reboot">перезагрузиться</option>
+        </select>
+      </label>
+      <label id="value-box">Секунды
+        <input id="value" type="number" min="1" value="300">
+      </label>
+      <label id="code-box" hidden>Датчик
+        <select id="code"></select>
+      </label>
+      <label id="on-box" hidden>Действие
+        <select id="on">
+          <option value="1">включить</option>
+          <option value="0">выключить</option>
+        </select>
+      </label>
+      <button type="submit">Поставить в очередь</button>
+      <span id="form-msg"></span>
+    </form>
+    <p class="hint">65535 - команда всем устройствам. Команда уходит, когда шлюз в следующий раз спросит сервер.</p>
+  </section>
+
+  <section>
+    <h2>Очередь команд</h2>
+    <table>
+      <thead><tr><th>Номер</th><th>Устройство</th><th>Команда</th><th>Состояние</th><th>Выдано шлюзу</th><th>Поставлена</th><th></th></tr></thead>
+      <tbody id="commands"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Замеры <span id="stats" class="hint"></span></h2>
+    <table>
+      <thead><tr><th>Устройство</th><th>Пакет</th><th>Время замера</th><th>Значения</th><th>Заряд</th><th>RSSI</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Журнал</h2>
+    <ul id="log"></ul>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

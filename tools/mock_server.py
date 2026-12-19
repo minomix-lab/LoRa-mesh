@@ -1,0 +1,792 @@
+"""Заглушка сервера сети LoRaMesh: ведёт себя как настоящий сервер для шлюза.
+
+Что умеет:
+- POST /uplink   - принять пакеты от шлюза (JSON с байтами в base64), разобрать,
+                   отсеять повторы, напечатать замеры по-русски;
+- GET  /downlink - отдать шлюзу команды из очереди и принять отчёты
+                   «передал в эфир» / «пакет испорчен»;
+- веб-панель на http://localhost:8080/ (файлы в папке web) и JSON для неё
+  под /api/...;
+- команды в консоли: cmd, list, cancel, help, quit.
+
+Только стандартная библиотека Python 3. Формат пакетов - как в
+LoRaMesh/src/packet.h и payloads.h (младший байт первым).
+Протокол со шлюзом - заметка «Протокол обмена шлюза с сервером»,
+подробно - tools/README.md.
+"""
+import argparse
+import base64
+import binascii
+import json
+import random
+import socket
+import sys
+import threading
+import time
+from collections import deque
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+WEB_DIR = Path(__file__).resolve().parent / "web"
+WEB_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+}
+MAX_BODY = 64 * 1024     # больше шлюз за раз не пришлёт
+MAX_PACKETS = 64         # пакетов в одном запросе /uplink
+MAX_ROWS = 300           # строк замеров в памяти для панели
+MAX_LOG = 200            # строк журнала для панели
+
+# ---------------------------------------------------------------- формат пакета
+
+HEADER_SIZE = 7
+DATA_FIXED = 8
+MAX_PACKET = 255
+
+TYPE_BEACON, TYPE_TIME_REQ, TYPE_DATA, TYPE_ACK, TYPE_COMMAND, TYPE_RESULT, TYPE_USER = range(7)
+TYPE_NAMES = {
+    TYPE_BEACON: "маяк", TYPE_TIME_REQ: "запрос времени", TYPE_DATA: "замеры",
+    TYPE_ACK: "подтверждение", TYPE_COMMAND: "команда", TYPE_RESULT: "результат команды",
+    TYPE_USER: "свои данные",
+}
+ROLE_LEAF, ROLE_NODE, ROLE_GATEWAY = 0, 1, 2
+ROLE_NAMES = {ROLE_LEAF: "лист", ROLE_NODE: "сетевой узел", ROLE_GATEWAY: "шлюз"}
+
+FLAG_NEED_ACK = 0x10
+FLAG_TIME_EXACT = 0x20
+FLAG_LOW_BATTERY = 0x40
+
+BROADCAST = 0xFFFF
+
+# Коды датчиков (заметка «Формат бинарного пакета»):
+# код: (название, байт на значение, со знаком, делитель, знаков после запятой, единица)
+SENSORS = {
+    1: ("температура", 2, True, 100, 2, "°C"),
+    2: ("влажность", 2, False, 100, 2, "%"),
+    3: ("давление", 2, False, 10, 1, "гПа"),
+    4: ("освещённость", 2, False, 1, 0, "лк"),
+    5: ("углекислый газ", 2, False, 1, 0, "ppm"),
+    6: ("шум", 1, False, 1, 0, "дБ"),
+    7: ("напряжение", 2, False, 1000, 3, "В"),
+}
+
+# Коды команд (payloads.h, CommandCode).
+CMD_SAMPLE_PERIOD = 1
+CMD_SEND_PERIOD = 2
+CMD_SENSOR = 3
+CMD_SAMPLE_NOW = 4
+CMD_STATE = 5
+CMD_REBOOT = 6
+CMD_NAMES = {
+    CMD_SAMPLE_PERIOD: "сменить период замеров",
+    CMD_SEND_PERIOD: "сменить период отправки",
+    CMD_SENSOR: "включить или выключить датчик",
+    CMD_SAMPLE_NOW: "опросить датчики сейчас",
+    CMD_STATE: "прислать состояние",
+    CMD_REBOOT: "перезагрузиться",
+}
+
+# Статус в результате команды (payloads.h, CommandStatus).
+STATUS_DONE, STATUS_UNKNOWN, STATUS_BAD_VALUE, STATUS_BUSY = range(4)
+STATUS_TEXT = {
+    STATUS_DONE: "выполнена",
+    STATUS_UNKNOWN: "отклонена: устройство не знает такой команды",
+    STATUS_BAD_VALUE: "отклонена: неверное значение",
+    STATUS_BUSY: "устройство занято, повторю позже",
+}
+
+
+class PacketError(ValueError):
+    """Пакет оборван, испорчен или в нём неизвестный код."""
+
+
+def put16(v):
+    return bytes((v & 0xFF, (v >> 8) & 0xFF))
+
+
+def get16(b, pos):
+    return b[pos] | (b[pos + 1] << 8)
+
+
+def get32(b, pos):
+    return b[pos] | (b[pos + 1] << 8) | (b[pos + 2] << 16) | (b[pos + 3] << 24)
+
+
+def write_code(code):
+    """Код датчика или команды: 0-127 - 1 байт, 128-32767 - 2 байта."""
+    if not 0 <= code <= 32767:
+        raise ValueError("код должен быть от 0 до 32767")
+    if code < 128:
+        return bytes((code,))
+    return bytes((0x80 | (code >> 8), code & 0xFF))
+
+
+def read_code(b, pos):
+    """Возвращает (код, сколько байт занял)."""
+    if pos >= len(b):
+        raise PacketError("пакет оборван на коде")
+    if b[pos] & 0x80 == 0:
+        return b[pos], 1
+    if pos + 1 >= len(b):
+        raise PacketError("пакет оборван на двухбайтовом коде")
+    return ((b[pos] & 0x7F) << 8) | b[pos + 1], 2
+
+
+def encode_header(net, ptype, role, device, seq, hops, flags=0):
+    if not (0 <= hops <= 15) or flags & 0x0F:
+        raise ValueError("неверные прыжки или отметки")
+    return bytes((net & 0xFF, (role << 4) | ptype)) + put16(device) + put16(seq) + bytes((flags | hops,))
+
+
+def decode_header(b):
+    if len(b) < HEADER_SIZE:
+        raise PacketError("пакет короче заголовка")
+    ptype = b[1] & 0x0F
+    role = (b[1] >> 4) & 0x03
+    if ptype == TYPE_BEACON or ptype > TYPE_USER or role > ROLE_GATEWAY or b[1] & 0xC0:
+        raise PacketError("неверный вид пакета или роль")
+    return {
+        "net": b[0], "type": ptype, "role": role,
+        "device": get16(b, 2), "seq": get16(b, 4),
+        "hops": b[6] & 0x0F, "flags": b[6] & 0xF0,
+    }
+
+
+def encode_command(net, role, device, seq, hops, target, cmd_id, ttl_min, code, value=b"", flags=0):
+    """Пакет команды, как encodeCommand в payloads.cpp."""
+    if len(value) > 255:
+        raise ValueError("значение команды длиннее 255 байт")
+    body = put16(target) + put16(cmd_id) + bytes((min(max(ttl_min, 0), 255),)) + write_code(code)
+    body += bytes((len(value),)) + bytes(value)
+    pkt = encode_header(net, TYPE_COMMAND, role, device, seq, hops, flags) + body
+    if len(pkt) > MAX_PACKET:
+        raise ValueError("команда не влезает в пакет")
+    return pkt
+
+
+def sensor_value(code, raw):
+    """Сырое значение -> (число, текст по-русски)."""
+    name, width, signed, div, digits, unit = SENSORS[code]
+    if signed and raw >= 1 << (8 * width - 1):
+        raw -= 1 << (8 * width)
+    value = raw / div
+    text = f"{value:.{digits}f}".replace(".", ",")
+    return value, f"{name} {text} {unit}"
+
+
+def decode_data(b):
+    """Разбор пакета замеров. Возвращает словарь; при ошибке - PacketError."""
+    h = decode_header(b)
+    if h["type"] != TYPE_DATA:
+        raise PacketError("это не пакет замеров")
+    if len(b) < HEADER_SIZE + DATA_FIXED:
+        raise PacketError("пакет замеров оборван")
+    p = HEADER_SIZE
+    out = {
+        "header": h, "battery": b[p], "first_time": get32(b, p + 1),
+        "period": b[p + 5] * 10, "samples": b[p + 6], "sensors": [],
+    }
+    count = b[p + 7]
+    pos = HEADER_SIZE + DATA_FIXED
+    for _ in range(count):
+        code, n = read_code(b, pos)
+        pos += n
+        if code not in SENSORS:
+            raise PacketError(f"неизвестный код датчика {code}, дальше разобрать нельзя")
+        width = SENSORS[code][1]
+        if pos + out["samples"] * width > len(b):
+            raise PacketError("пакет замеров оборван")
+        raws = []
+        for _ in range(out["samples"]):
+            raws.append(int.from_bytes(b[pos:pos + width], "little"))
+            pos += width
+        out["sensors"].append((code, raws))
+    if pos != len(b):
+        raise PacketError("лишние байты в конце пакета")
+    return out
+
+
+def decode_result(b):
+    """Разбор результата команды."""
+    h = decode_header(b)
+    if h["type"] != TYPE_RESULT:
+        raise PacketError("это не результат команды")
+    if len(b) < HEADER_SIZE + 4:
+        raise PacketError("результат команды оборван")
+    p = HEADER_SIZE
+    status = b[p + 2]
+    if status > STATUS_BUSY:
+        raise PacketError("неизвестный статус результата")
+    if HEADER_SIZE + 4 + b[p + 3] != len(b):
+        raise PacketError("длина результата не сходится")
+    return {"header": h, "id": get16(b, p), "status": status, "data": bytes(b[p + 4:])}
+
+
+def battery_text(level):
+    if level == 0:
+        return "питание от сети"
+    if level == 255:
+        return "заряд неизвестен"
+    return f"заряд {round(level * 100 / 254)} %"
+
+
+def parse_time(text, fallback):
+    """ISO-время от шлюза ("2026-12-18T10:05:00Z") -> секунды UNIX."""
+    if not isinstance(text, str):
+        return fallback
+    try:
+        dt = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return fallback
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def clock(t):
+    return datetime.fromtimestamp(t).strftime("%H:%M:%S")
+
+
+def stamp(t):
+    return datetime.fromtimestamp(t).strftime("%d.%m %H:%M:%S")
+
+
+# ---------------------------------------------------------------- состояние сервера
+
+WAITING, SENT, DONE, REJECTED, CANCELLED = "waiting", "sent", "done", "rejected", "cancelled"
+STATE_TEXT = {
+    WAITING: "ждёт", SENT: "отправлена шлюзом", DONE: "выполнена",
+    REJECTED: "отклонена", CANCELLED: "отменена",
+}
+
+
+class MockServer:
+    """Вся логика без сети: удобно проверять. Время - параметр now (секунды)."""
+
+    def __init__(self, net=1, hops=4, retry=1800, dedup=1800, poll=30,
+                 server_device=0, first_id=None, out=print):
+        self.net = net
+        self.hops = hops
+        self.retry = retry
+        self.dedup = dedup
+        self.poll = poll
+        self.server_device = server_device
+        self.out = out
+        self.lock = threading.RLock()
+        self.seen = {}                # (устройство, номер пакета) -> когда принят
+        self.rows = deque(maxlen=MAX_ROWS)
+        self.log = deque(maxlen=MAX_LOG)
+        self.commands = {}            # номер команды -> описание
+        self.next_id = first_id if first_id is not None else random.randint(1, 60000)
+        self.seq = random.randint(0, 0xFFFF)
+        self.last_poll = None
+        self.last_uplink = None
+        self.stats = {"packets": 0, "duplicates": 0, "bad": 0}
+
+    def say(self, text, now):
+        self.log.append({"time": stamp(now), "text": text})
+        self.out(text)
+
+    # ---------- приём пакетов
+
+    def uplink(self, body, now):
+        """body - разобранный JSON запроса. Возвращает (код HTTP, ответ)."""
+        if not isinstance(body, dict) or not isinstance(body.get("packets"), list):
+            return 400, {"error": "нужен объект с полем packets (список)"}
+        packets = body["packets"]
+        if len(packets) > MAX_PACKETS:
+            return 400, {"error": f"больше {MAX_PACKETS} пакетов за раз"}
+        gateway = body.get("gateway", "?")
+        result = {"accepted": 0, "duplicates": 0, "bad": 0}
+        with self.lock:
+            self.last_uplink = now
+            self.forget_old(now)
+            for item in packets:
+                kind = self.uplink_one(item, gateway, now)
+                result[kind] += 1
+                self.stats["packets" if kind == "accepted" else kind] += 1
+        return 200, result
+
+    def forget_old(self, now):
+        for key in [k for k, t in self.seen.items() if now - t > self.dedup]:
+            del self.seen[key]
+
+    def uplink_one(self, item, gateway, now):
+        if not isinstance(item, dict) or not isinstance(item.get("data"), str):
+            self.say(f"шлюз {gateway}: пакет без поля data, пропущен", now)
+            return "bad"
+        try:
+            raw = base64.b64decode(item["data"], validate=True)
+        except (binascii.Error, ValueError):
+            self.say(f"шлюз {gateway}: data - не base64, пакет пропущен", now)
+            return "bad"
+        received = parse_time(item.get("received_at"), now)
+        rssi = item.get("rssi")
+        snr = item.get("snr")
+        try:
+            if not 0 < len(raw) <= MAX_PACKET:
+                raise PacketError("неверная длина пакета")
+            h = decode_header(raw)
+        except PacketError as e:
+            self.say(f"шлюз {gateway}: испорченный пакет ({e}): {raw.hex(' ')}", now)
+            return "bad"
+        key = (h["device"], h["seq"])
+        if key in self.seen:
+            self.say(f"устройство {h['device']}, пакет {h['seq']}: повтор, отброшен", now)
+            return "duplicates"
+        try:
+            if h["type"] == TYPE_DATA:
+                self.show_data(decode_data(raw), received, rssi, snr, now)
+            elif h["type"] == TYPE_RESULT:
+                self.show_result(decode_result(raw), now)
+            else:
+                self.say(f"устройство {h['device']}, пакет {h['seq']}: "
+                         f"{TYPE_NAMES[h['type']]}, {len(raw)} байт: {raw.hex(' ')}", now)
+        except PacketError as e:
+            self.say(f"устройство {h['device']}, пакет {h['seq']}: не разобран ({e})", now)
+            return "bad"
+        self.seen[key] = now
+        return "accepted"
+
+    def show_data(self, d, received, rssi, snr, now):
+        h = d["header"]
+        exact = bool(h["flags"] & FLAG_TIME_EXACT)
+        # Нет точного времени - в пакете «сколько секунд назад» (протокол, п. 4).
+        first = d["first_time"] if exact else received - d["first_time"]
+        parts = []
+        for i in range(d["samples"]):
+            t = first + i * d["period"]
+            values = []
+            for code, raws in d["sensors"]:
+                values.append(sensor_value(code, raws[i])[1])
+            parts.append(", ".join(values) + f" ({clock(t)})")
+            self.rows.append({
+                "device": h["device"], "seq": h["seq"], "time": stamp(t),
+                "exact": exact, "values": values, "rssi": rssi, "snr": snr,
+                "battery": battery_text(d["battery"]),
+            })
+        signal = f", RSSI {rssi}" if rssi is not None else ""
+        note = "" if exact else ", время примерное"
+        low = ", батарея садится" if h["flags"] & FLAG_LOW_BATTERY else ""
+        head = (f"устройство {h['device']}, пакет {h['seq']} "
+                f"({battery_text(d['battery'])}{low}{signal}{note}): ")
+        self.say(head + ("; ".join(parts) if parts else "без замеров"), now)
+
+    def show_result(self, r, now):
+        h = r["header"]
+        cmd = self.commands.get(r["id"])
+        text = f"устройство {h['device']}: команда {r['id']} {STATUS_TEXT[r['status']]}"
+        if r["data"]:
+            text += f", данные: {r['data'].hex(' ')}"
+        if cmd is None:
+            text += " (сервер такую не отправлял)"
+        elif cmd["state"] in (WAITING, SENT):
+            if r["data"]:
+                cmd["reply"] = r["data"].hex(" ")
+            if r["status"] == STATUS_BUSY:
+                cmd["note"] = "устройство занято, повтор по расписанию"
+            else:
+                cmd["state"] = DONE if r["status"] == STATUS_DONE else REJECTED
+                cmd["note"] = "" if r["status"] == STATUS_DONE else STATUS_TEXT[r["status"]]
+                cmd["finished"] = now
+        self.say(text, now)
+
+    # ---------- очередь команд
+
+    def queue_command(self, device, kind, now, value=None, code=None, on=None):
+        """Поставить команду в очередь. Возвращает номер команды.
+        kind: period, measure, sensor, poll, status, reboot."""
+        if not isinstance(device, int) or not 0 <= device <= 0xFFFF:
+            raise ValueError("номер устройства от 0 до 65535 (65535 - всем)")
+        if kind in ("period", "measure"):
+            if not isinstance(value, int) or not 1 <= value <= 0xFFFFFFFF:
+                raise ValueError("период - целое число секунд больше 0")
+            ccode = CMD_SEND_PERIOD if kind == "period" else CMD_SAMPLE_PERIOD
+            # 2 байта, если влезает (как в проверках payloads), иначе 4.
+            payload = value.to_bytes(2 if value <= 0xFFFF else 4, "little")
+            desc = f"{CMD_NAMES[ccode]}: {value} с"
+        elif kind == "sensor":
+            if not isinstance(code, int) or not 0 <= code <= 32767:
+                raise ValueError("код датчика от 0 до 32767")
+            if not isinstance(on, bool):
+                raise ValueError("нужно on или off")
+            ccode = CMD_SENSOR
+            payload = write_code(code) + bytes((1 if on else 0,))
+            name = f" ({SENSORS[code][0]})" if code in SENSORS else ""
+            desc = f"{'включить' if on else 'выключить'} датчик {code}{name}"
+        elif kind == "poll":
+            ccode, payload, desc = CMD_SAMPLE_NOW, b"", CMD_NAMES[CMD_SAMPLE_NOW]
+        elif kind == "status":
+            ccode, payload, desc = CMD_STATE, b"", CMD_NAMES[CMD_STATE]
+        elif kind == "reboot":
+            ccode, payload, desc = CMD_REBOOT, b"", CMD_NAMES[CMD_REBOOT]
+        else:
+            raise ValueError(f"неизвестная команда {kind}")
+        with self.lock:
+            cmd_id = self.take_id()
+            self.commands[cmd_id] = {
+                "id": cmd_id, "device": device, "code": ccode, "value": payload,
+                "text": desc, "state": WAITING, "created": now, "handed": None,
+                "tries": 0, "note": "", "reply": "", "finished": None,
+            }
+            self.say(f"команда {cmd_id} устройству {device}: {desc} - в очереди", now)
+        return cmd_id
+
+    def take_id(self):
+        for _ in range(0x10000):
+            cmd_id = self.next_id
+            self.next_id = self.next_id % 0xFFFF + 1  # 1..65535, 0 не используем
+            if cmd_id not in self.commands:
+                return cmd_id
+        raise ValueError("нет свободных номеров команд")
+
+    def cancel(self, cmd_id, now):
+        with self.lock:
+            cmd = self.commands.get(cmd_id)
+            if cmd is None or cmd["state"] not in (WAITING, SENT):
+                return False
+            cmd["state"] = CANCELLED
+            cmd["finished"] = now
+            self.say(f"команда {cmd_id} отменена", now)
+            return True
+
+    def downlink(self, reports, now):
+        """Отчёты шлюза [(номер, "sent"|"rejected")] и выдача команд.
+        Возвращает {"packets": [{"id":..., "data": base64}]}."""
+        with self.lock:
+            self.last_poll = now
+            for cmd_id, status in reports:
+                cmd = self.commands.get(cmd_id)
+                if cmd is None or cmd["state"] not in (WAITING, SENT):
+                    continue
+                if status == "sent":
+                    cmd["state"] = SENT
+                    self.say(f"шлюз передал в эфир команду {cmd_id}", now)
+                elif status == "rejected":
+                    cmd["state"] = REJECTED
+                    cmd["note"] = "шлюз отклонил пакет как испорченный"
+                    cmd["finished"] = now
+                    self.say(f"шлюз отклонил команду {cmd_id}: пакет испорчен", now)
+            packets = []
+            for cmd in self.commands.values():
+                if cmd["state"] not in (WAITING, SENT):
+                    continue
+                if cmd["handed"] is not None and now - cmd["handed"] < self.retry:
+                    continue
+                packets.append({"id": cmd["id"], "data": base64.b64encode(self.build(cmd)).decode()})
+                if cmd["handed"] is not None:
+                    self.say(f"команда {cmd['id']}: результата нет, повторяю (попытка {cmd['tries'] + 1})", now)
+                    cmd["state"] = WAITING
+                cmd["handed"] = now
+                cmd["tries"] += 1
+            return {"packets": packets}
+
+    def build(self, cmd):
+        # Каждой выдаче - новый номер пакета, номер команды прежний:
+        # устройство узнает повтор по номеру команды и не выполнит её дважды.
+        self.seq = (self.seq + 1) & 0xFFFF
+        ttl = max(1, min(255, round(self.retry / 60)))  # срок хранения в ящике, минуты
+        return encode_command(self.net, ROLE_GATEWAY, self.server_device, self.seq, self.hops,
+                              cmd["device"], cmd["id"], ttl, cmd["code"], cmd["value"])
+
+    # ---------- для панели и консоли
+
+    def state(self, now):
+        with self.lock:
+            ago = None if self.last_poll is None else max(0, int(now - self.last_poll))
+            up = None if self.last_uplink is None else max(0, int(now - self.last_uplink))
+            commands = []
+            for cmd in sorted(self.commands.values(), key=lambda c: c["created"], reverse=True):
+                state_text = STATE_TEXT[cmd["state"]]
+                if cmd["state"] == WAITING and cmd["handed"] is not None:
+                    state_text += " (выдана шлюзу)"
+                commands.append({
+                    "id": cmd["id"], "device": cmd["device"], "text": cmd["text"],
+                    "state": cmd["state"], "state_text": state_text, "tries": cmd["tries"],
+                    "note": cmd["note"], "reply": cmd["reply"], "created": stamp(cmd["created"]),
+                })
+            return {
+                "gateway": {
+                    "online": ago is not None and ago <= 2 * self.poll,
+                    "last_poll_ago": ago, "last_uplink_ago": up, "poll_period": self.poll,
+                },
+                "measurements": list(reversed(self.rows)),
+                "commands": commands,
+                "log": list(reversed(self.log)),
+                "stats": dict(self.stats),
+                "sensors": {str(k): v[0] for k, v in SENSORS.items()},
+            }
+
+    def list_text(self):
+        with self.lock:
+            if not self.commands:
+                return "очередь команд пуста"
+            lines = []
+            for cmd in sorted(self.commands.values(), key=lambda c: c["id"]):
+                extra = f", {cmd['note']}" if cmd["note"] else ""
+                lines.append(f"  {cmd['id']}: устройство {cmd['device']}, {cmd['text']} - "
+                             f"{STATE_TEXT[cmd['state']]}, выдано шлюзу {cmd['tries']} раз{extra}")
+            return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- HTTP
+
+def parse_reports_query(query):
+    """?sent=17,18&rejected=19 -> [(17,"sent"), (18,"sent"), (19,"rejected")]."""
+    reports = []
+    q = parse_qs(query)
+    for status in ("sent", "rejected"):
+        for part in ",".join(q.get(status, [])).split(","):
+            part = part.strip()
+            if part:
+                reports.append((int(part), status))
+    return reports
+
+
+def parse_reports_json(body):
+    """{"reports":[{"id":17,"status":"sent"}]} -> [(17,"sent")]."""
+    if not isinstance(body, dict):
+        raise ValueError("нужен объект JSON")
+    items = body.get("reports", [])
+    if not isinstance(items, list):
+        raise ValueError("reports - список")
+    reports = []
+    for it in items:
+        if (not isinstance(it, dict) or not isinstance(it.get("id"), int)
+                or it.get("status") not in ("sent", "rejected")):
+            raise ValueError("отчёт: {\"id\": число, \"status\": \"sent\" или \"rejected\"}")
+        reports.append((it["id"], it["status"]))
+    return reports
+
+
+class ContentTypeError(Exception):
+    """Запрос не в формате JSON (ответ 415)."""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "LoRaMeshMock/1.0"
+
+    def log_message(self, fmt, *args):
+        pass  # каждый запрос не печатаем, иначе за опросами шлюза ничего не видно
+
+    @property
+    def core(self):
+        return self.server.core
+
+    def reply_json(self, status, data):
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self, strict):
+        """Тело запроса как JSON. strict - только с Content-Type: application/json
+        (для панели: чужая страница в браузере так отправить не сможет)."""
+        ctype = self.headers.get_content_type()
+        if strict and ctype != "application/json":
+            raise ContentTypeError("ожидается Content-Type: application/json")
+        if not strict and ctype not in ("application/json", "application/x-www-form-urlencoded", "text/plain"):
+            raise ContentTypeError("ожидается JSON")
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ValueError("неверный Content-Length") from None
+        if not 0 < size <= MAX_BODY:
+            raise ValueError(f"тело запроса должно быть от 1 до {MAX_BODY} байт")
+        try:
+            return json.loads(self.rfile.read(size).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+            raise ValueError("тело запроса - не JSON") from None
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        now = time.time()
+        if url.path == "/downlink":
+            try:
+                reports = parse_reports_query(url.query)
+            except ValueError:
+                return self.reply_json(400, {"error": "sent и rejected - номера через запятую"})
+            return self.reply_json(200, self.core.downlink(reports, now))
+        if url.path == "/api/state":
+            return self.reply_json(200, self.core.state(now))
+        if url.path in WEB_FILES:
+            name, ctype = WEB_FILES[url.path]
+            try:
+                body = (WEB_DIR / name).read_bytes()
+            except OSError:
+                return self.reply_json(500, {"error": f"нет файла web/{name}"})
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return None
+        return self.reply_json(404, {"error": "неизвестный адрес"})
+
+    def do_POST(self):
+        url = urlsplit(self.path)
+        now = time.time()
+        routes = {"/uplink": False, "/downlink": False, "/api/command": True, "/api/cancel": True}
+        if url.path not in routes:
+            return self.reply_json(404, {"error": "неизвестный адрес"})
+        try:
+            body = self.read_json(strict=routes[url.path])
+            if url.path == "/uplink":
+                return self.reply_json(*self.core.uplink(body, now))
+            if url.path == "/downlink":
+                return self.reply_json(200, self.core.downlink(parse_reports_json(body), now))
+            if not isinstance(body, dict):
+                raise ValueError("нужен объект JSON")
+            if url.path == "/api/cancel":
+                if not isinstance(body.get("id"), int):
+                    raise ValueError("нужен номер команды id")
+                ok = self.core.cancel(body["id"], now)
+                return self.reply_json(200 if ok else 409, {"ok": ok})
+            cmd_id = self.core.queue_command(
+                body.get("device"), body.get("kind"), now,
+                value=body.get("value"), code=body.get("code"), on=body.get("on"))
+            return self.reply_json(200, {"id": cmd_id})
+        except ContentTypeError as e:
+            return self.reply_json(415, {"error": str(e)})
+        except ValueError as e:
+            return self.reply_json(400, {"error": str(e)})
+
+
+def make_server(host, port, core):
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    server.core = core
+    return server
+
+
+# ---------------------------------------------------------------- консоль
+
+HELP = """Команды (номер устройства - как DEVICE_ID в скетче, 65535 - всем):
+  cmd <устройство> period <секунды>        сменить период отправки (T_отпр)
+  cmd <устройство> measure <секунды>       сменить период замеров (T_зам)
+  cmd <устройство> sensor <код> on|off     включить или выключить датчик
+  cmd <устройство> poll                    опросить датчики сейчас
+  cmd <устройство> status                  прислать состояние
+  cmd <устройство> reboot                  перезагрузиться
+  list                                     очередь команд
+  cancel <номер команды>                   отменить команду
+  help                                     эта подсказка
+  quit                                     остановить сервер"""
+
+
+def console_command(core, line, now):
+    """Одна строка из консоли. Возвращает текст ответа (или None для quit)."""
+    words = line.split()
+    if not words:
+        return ""
+    w0 = words[0].lower()
+    try:
+        if w0 in ("quit", "exit"):
+            return None
+        if w0 == "help":
+            return HELP
+        if w0 == "list":
+            return core.list_text()
+        if w0 == "cancel" and len(words) == 2:
+            return "отменено" if core.cancel(int(words[1]), now) else "такой ждущей команды нет"
+        if w0 == "cmd" and len(words) >= 3:
+            device = int(words[1])
+            kind = words[2].lower()
+            if kind in ("period", "measure") and len(words) == 4:
+                core.queue_command(device, kind, now, value=int(words[3]))
+            elif kind == "sensor" and len(words) == 5 and words[4].lower() in ("on", "off"):
+                core.queue_command(device, kind, now, code=int(words[3]), on=words[4].lower() == "on")
+            elif kind in ("poll", "status", "reboot") and len(words) == 3:
+                core.queue_command(device, kind, now)
+            else:
+                return "не понял команду, наберите help"
+            return ""
+    except ValueError as e:
+        return f"ошибка: {e}"
+    return "не понял команду, наберите help"
+
+
+def console_loop(core, server):
+    # Конец ввода (запуск без окна консоли) сервер не останавливает - только quit.
+    try:
+        for line in sys.stdin:
+            answer = console_command(core, line, time.time())
+            if answer is None:
+                server.shutdown()
+                return
+            if answer:
+                print(answer, flush=True)
+    except (OSError, ValueError, UnicodeDecodeError):
+        pass
+
+
+def lan_addresses():
+    addrs = set()
+    try:
+        addrs.update(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError:
+        pass
+    try:  # адрес, через который компьютер выходит в сеть (пакет не отправляется)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 80))
+            addrs.add(s.getsockname()[0])
+    except OSError:
+        pass
+    return sorted(a for a in addrs if not a.startswith(("127.", "169.254.", "0.")))
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace", line_buffering=True)
+        except (AttributeError, ValueError):
+            pass
+    ap = argparse.ArgumentParser(description="Заглушка сервера сети LoRaMesh")
+    ap.add_argument("--port", type=int, default=8080, help="порт (8080)")
+    ap.add_argument("--host", default="0.0.0.0", help="адрес (0.0.0.0 - все сети компьютера)")
+    ap.add_argument("--retry", type=int, default=1800, help="повтор команды без результата, секунды (t_хран, 1800)")
+    ap.add_argument("--dedup", type=int, default=1800, help="сколько помнить пакеты для отсева повторов, секунды (1800)")
+    ap.add_argument("--poll", type=int, default=30, help="период опроса шлюза, секунды (T_опр, 30)")
+    ap.add_argument("--net", type=int, default=1, help="номер сети в командах (netId, 1)")
+    ap.add_argument("--hops", type=int, default=4, help="прыжков у команды (H_нач, 4)")
+    ap.add_argument("--first-id", type=int, default=None, help="номер первой команды (по умолчанию случайный)")
+    args = ap.parse_args()
+
+    core = MockServer(net=args.net, hops=args.hops, retry=args.retry, dedup=args.dedup,
+                      poll=args.poll, first_id=args.first_id,
+                      out=lambda s: print(f"{clock(time.time())}  {s}", flush=True))
+    try:
+        server = make_server(args.host, args.port, core)
+    except OSError as e:
+        print(f"Не удалось занять порт {args.port}: {e}. Может, заглушка уже запущена?")
+        sys.exit(1)
+    print(f"Заглушка сервера LoRaMesh, порт {args.port}")
+    print(f"Панель в браузере на этом компьютере: http://localhost:{args.port}/")
+    addrs = lan_addresses()
+    if addrs:
+        print("Адрес для шлюза (secrets.h) - тот, что в одной сети Wi-Fi со шлюзом:")
+        for a in addrs:
+            print(f"  http://{a}:{args.port}")
+    else:
+        print("Адрес компьютера в сети не найден: посмотрите ipconfig, строка IPv4.")
+    print("Наберите help - список команд. Остановить - quit или Ctrl+C.", flush=True)
+    threading.Thread(target=console_loop, args=(core, server), daemon=True).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        print("Сервер остановлен.")
+
+
+if __name__ == "__main__":
+    main()
