@@ -1,9 +1,9 @@
-// Проверки сети из нескольких узлов: пакет растекается по общему «эфиру»
-// (tests/fakes.h). Запуск: tests/run_tests.bat
+// Проверки сети из нескольких сетевых узлов (node.h): пакет растекается
+// по общему «эфиру» (tests/fakes.h). Запуск: tests/run_tests.bat
 #include "check.h"
 #include "fakes.h"
 
-#include "forwarder.h"
+#include "node.h"
 #include "payloads.h"
 
 using namespace loramesh;
@@ -13,26 +13,45 @@ namespace {
 
 constexpr int kMax = FakeMedium::kMaxNodes;
 
-// Сеть из n узлов: у каждого свои часы (своя случайность), радио и затопление.
+// Сеть из n узлов: у каждого свои часы (своя случайность), радио и круг узла.
 struct Net {
     FakeTime t;
     FakeMedium medium{t};
     int n;
     FakeClock* clock[kMax] = {};
     FakeRadio* radio[kMax] = {};
+    Node* node[kMax] = {};
     Forwarder* fwd[kMax] = {};
     uint32_t got[kMax] = {};  // сколько раз узел принял пакет впервые
 
-    explicit Net(int count, const Config& cfg = Config()) : n(count) {
+    struct Ctx {
+        Net* net;
+        int id;
+    } ctx[kMax];
+
+    explicit Net(int count, const Config& base = Config()) : n(count) {
         for (int i = 0; i < n; ++i) {
+            Config cfg = base;
+            cfg.deviceId = static_cast<uint16_t>(100 + i);
             clock[i] = new FakeClock(t, 1000 + 77 * i);
             radio[i] = new FakeRadio(medium, i);
-            fwd[i] = new Forwarder(cfg, *clock[i], *radio[i]);
+            node[i] = new Node(cfg, *clock[i], *radio[i]);
+            node[i]->begin();
+            fwd[i] = &node[i]->forwarder();
+            ctx[i] = {this, i};
+            node[i]->onPacket(
+                [](const ReceivedPacket& p, void* c) {
+                    Ctx* x = static_cast<Ctx*>(c);
+                    if (p.result == RxResult::Queued || p.result == RxResult::LastHop ||
+                        p.result == RxResult::QueueFull)
+                        ++x->net->got[x->id];
+                },
+                &ctx[i]);
         }
     }
     ~Net() {
         for (int i = 0; i < n; ++i) {
-            delete fwd[i];
+            delete node[i];
             delete radio[i];
             delete clock[i];
         }
@@ -42,34 +61,17 @@ struct Net {
         for (uint32_t k = 0; k < ms; ++k) {
             ++t.ms;
             medium.tick();
-            for (int i = 0; i < n; ++i) {
-                uint8_t buf[kMaxPacket];
-                size_t len = sizeof(buf);
-                int16_t rssi;
-                float snr;
-                while (radio[i]->receive(buf, len, rssi, snr)) {
-                    const RxResult r = fwd[i]->onReceive(buf, len, rssi);
-                    if (r == RxResult::Queued || r == RxResult::LastHop || r == RxResult::QueueFull)
-                        ++got[i];
-                    len = sizeof(buf);
-                }
-                fwd[i]->loop();
-            }
+            for (int i = 0; i < n; ++i) node[i]->loop();
         }
     }
 
     // Узел from отправляет свой пакет со счётчиком прыжков hops.
-    void sendFrom(int from, uint16_t seq, uint8_t hops) {
-        Header h;
-        h.net = 1;
-        h.type = PacketType::TimeRequest;
-        h.role = Role::Node;
-        h.device = static_cast<uint16_t>(100 + from);
-        h.seq = seq;
+    void sendFrom(int from, uint8_t hops) {
+        Header h = node[from]->newHeader(PacketType::TimeRequest);
         h.hops = hops;
         uint8_t buf[kMaxPacket];
         const size_t len = encodeTimeRequest(h, buf, sizeof(buf));
-        fwd[from]->sendOwn(buf, len);
+        node[from]->send(buf, len);
     }
 };
 
@@ -81,7 +83,7 @@ void test_chain_each_node_sends_once() {
     net.medium.link(0, 1);
     net.medium.link(1, 2);
     net.medium.link(2, 3);
-    net.sendFrom(0, 1, 4);
+    net.sendFrom(0, 4);
     net.run(5000);
     TEST_ASSERT_EQUAL(1, net.got[3]);
     for (int i = 0; i < 4; ++i) TEST_ASSERT_EQUAL(1, net.medium.txBy[i]);
@@ -98,7 +100,7 @@ void test_grid_3x3_all_receive() {
             if (c < 2) net.medium.link(i, i + 1, -70);
             if (r < 2) net.medium.link(i, i + 3, -70);
         }
-    net.sendFrom(0, 1, 4);
+    net.sendFrom(0, 4);
     net.run(10000);
     for (int i = 1; i < 9; ++i) TEST_ASSERT_EQUAL(1, net.got[i]);
     TEST_ASSERT_TRUE(net.medium.transmissions <= 9);
@@ -109,7 +111,7 @@ void test_grid_3x3_all_receive() {
 void test_hops_limit() {
     Net net(5);
     for (int i = 0; i < 4; ++i) net.medium.link(i, i + 1);
-    net.sendFrom(0, 1, 2);
+    net.sendFrom(0, 2);
     net.run(5000);
     TEST_ASSERT_EQUAL(1, net.got[1]);
     TEST_ASSERT_EQUAL(1, net.got[2]);
@@ -126,7 +128,7 @@ void test_airtime_exhausted_defers() {
     net.medium.link(1, 2);
     net.fwd[1]->airtime().record(0, net.fwd[1]->airtime().budget());
     net.t.ms = 59 * 60000UL;  // израсходованное уйдёт в 60:00
-    net.sendFrom(0, 1, 4);
+    net.sendFrom(0, 4);
     net.run(30000);
     TEST_ASSERT_EQUAL(1, net.got[1]);
     TEST_ASSERT_EQUAL(0, net.got[2]);  // узел 1 молчит
@@ -154,11 +156,40 @@ void test_collision_other_path() {
     net.clock[B]->setFixedRandom(100);
     net.clock[C]->setFixedRandom(100);
     net.clock[E]->setFixedRandom(1000000);  // E ждёт дольше всех
-    net.sendFrom(A, 1, 4);
+    net.sendFrom(A, 4);
     net.run(5000);
     TEST_ASSERT_TRUE(net.medium.collisions >= 1);
     TEST_ASSERT_EQUAL(1, net.got[D]);
     TEST_ASSERT_EQUAL(1, net.medium.txBy[E]);
+}
+
+// Как ручная проверка 3: три платы на одном столе слышат друг друга, но
+// плата 3 в режиме «стою далеко» не слышит пакеты прямо от отправителя.
+// Пакет 1 доходит до 3 через 2; номера пакетов узла идут подряд.
+void test_desk_check_with_far_filter() {
+    Net net(3);
+    net.medium.link(0, 1);
+    net.medium.link(1, 2);
+    net.medium.link(0, 2);
+    net.node[2]->setRxFilter(
+        [](const uint8_t* data, size_t len, int16_t, void*) {
+            Header h;
+            return !decodeHeader(data, len, h) || h.hops < Config().initialHops;
+        },
+        nullptr);
+    const Header h1 = net.node[0]->newHeader(PacketType::Data);
+    const Header h2 = net.node[0]->newHeader(PacketType::Data);
+    TEST_ASSERT_EQUAL(100, h1.device);
+    TEST_ASSERT_EQUAL(static_cast<uint16_t>(h1.seq + 1), h2.seq);
+    TEST_ASSERT_EQUAL(Config().initialHops, h1.hops);
+    TEST_ASSERT_TRUE(h1.role == Role::Node);
+
+    net.sendFrom(0, Config().initialHops);
+    net.run(5000);
+    TEST_ASSERT_EQUAL(1, net.got[2]);
+    TEST_ASSERT_TRUE(net.node[2]->stats().filtered >= 1);
+    TEST_ASSERT_EQUAL(1, net.fwd[1]->stats().forwarded);
+    TEST_ASSERT_TRUE(net.node[1]->stats().radioPackets >= 2);  // пакет 1 и передача 3
 }
 
 int main() {
@@ -168,5 +199,6 @@ int main() {
     RUN_TEST(test_hops_limit);
     RUN_TEST(test_airtime_exhausted_defers);
     RUN_TEST(test_collision_other_path);
+    RUN_TEST(test_desk_check_with_far_filter);
     return UNITY_END();
 }
