@@ -296,5 +296,112 @@ class OverHttp(unittest.TestCase):
         self.assertEqual(400, self.request("/downlink", {"reports": [{"id": "x"}]})[0])
 
 
+class FakePort:
+    """Порт в памяти: отдаёт заданные строки кусками, как настоящий с таймаутом,
+    и запоминает ответы. Строки кончились - взводит stop."""
+
+    def __init__(self, chunks, stop):
+        self.chunks = list(chunks)
+        self.stop = stop
+        self.written = b""
+
+    def readline(self):
+        if not self.chunks:
+            self.stop.set()
+            return b""
+        return self.chunks.pop(0)
+
+    def write(self, data):
+        self.written += data
+
+    def flush(self):
+        pass
+
+
+class OverUsb(unittest.TestCase):
+    """Канал USB: строки @HELLO, @UP, @POLL - то же, что запросы по HTTP."""
+
+    def test_hello_and_time(self):
+        core, lines = quiet_server()
+        self.assertEqual(f"@OK 200 {int(T0)}", ms.handle_serial_line(core, "@HELLO 1\r\n", T0 + 0.7))
+        self.assertIn("шлюз 1 подключился по USB", lines[-1])
+
+    def test_uplink_accepted_duplicate_bad(self):
+        core, lines = quiet_server()
+        up = "@UP " + json.dumps(uplink_body(EXAMPLE_48))
+        self.assertEqual(f"@OK 200 {int(T0)}", ms.handle_serial_line(core, up + "\r\n", T0))
+        self.assertIn("температура 23,45 °C", lines[-1])
+        self.assertIn("через USB", lines[-1])
+        self.assertEqual("USB", core.rows[0]["source"])
+        self.assertEqual(f"@OK 200 {int(T0) + 5}", ms.handle_serial_line(core, up, T0 + 5))
+        self.assertEqual(1, core.stats["duplicates"])
+        self.assertEqual(5, len(core.rows))
+        self.assertEqual(f"@OK 400 {int(T0)}", ms.handle_serial_line(core, "@UP {не json", T0))
+        self.assertEqual(f"@OK 400 {int(T0)}", ms.handle_serial_line(core, '@UP {"gateway": 1}', T0))
+        self.assertEqual(f"@OK 400 {int(T0)}", ms.handle_serial_line(core, "@UP", T0))
+        # тот же пакет по Wi-Fi - повтор: отсев общий
+        self.assertEqual(1, core.uplink(uplink_body(EXAMPLE_48), T0 + 9)[1]["duplicates"])
+
+    def test_poll_with_reports(self):
+        core, _ = quiet_server()
+        core.queue_command(1, "poll", T0)
+        core.queue_command(2, "status", T0)
+        reply = ms.handle_serial_line(core, "@POLL /downlink?gateway=1", T0)
+        word, code, unix, body = reply.split(" ", 3)
+        self.assertEqual(("@DOWN", "200", str(int(T0))), (word, code, unix))
+        self.assertEqual([5, 6], [p["id"] for p in json.loads(body)["packets"]])
+        reply = ms.handle_serial_line(core, "@POLL /downlink?gateway=1&sent=5&rejected=6", T0 + 30)
+        self.assertEqual(f'@DOWN 200 {int(T0) + 30} {{"packets":[]}}', reply)
+        self.assertEqual("sent", core.commands[5]["state"])
+        self.assertEqual("rejected", core.commands[6]["state"])
+        g = core.state(T0 + 31)["gateway"]
+        self.assertTrue(g["online"])
+        self.assertEqual("USB", g["channel"])
+        self.assertTrue(ms.handle_serial_line(core, "@POLL /downlink?sent=abc", T0).startswith("@DOWN 400 "))
+        self.assertTrue(ms.handle_serial_line(core, "@POLL /other", T0).startswith("@DOWN 404 "))
+        core.downlink([], T0 + 40)                 # потом спросил по Wi-Fi
+        self.assertEqual("Wi-Fi", core.state(T0 + 41)["gateway"]["channel"])
+
+    def test_unknown_and_log(self):
+        core, lines = quiet_server()
+        self.assertEqual("@ERR unknown", ms.handle_serial_line(core, "@FLY 1", T0))
+        self.assertIsNone(ms.handle_serial_line(core, "Узел 1 запущен\r\n", T0))
+        self.assertEqual("плата: Узел 1 запущен", lines[-1])
+        self.assertEqual("плата: Узел 1 запущен", core.log[-1]["text"])
+        self.assertIsNone(ms.handle_serial_line(core, "\r\n", T0))
+
+    def test_reader_loop_one_exchange(self):
+        core, lines = quiet_server()
+        core.queue_command(1, "poll", T0)
+        stop = threading.Event()
+        up = ("@UP " + json.dumps(uplink_body(EXAMPLE_48)) + "\r\n").encode()
+        port = FakePort([b"boot ok\r\n", b"@HELLO 1\r\n", up[:20], up[20:],   # строка пришла по кускам
+                         b"", b"@POLL /downlink?gateway=1\n"], stop)
+        ms.pump_serial(core, port, stop, now=lambda: T0)
+        answers = port.written.decode().split("\n")
+        self.assertEqual("", answers[-1])          # каждый ответ кончается \n
+        self.assertEqual(f"@OK 200 {int(T0)}", answers[0])
+        self.assertEqual(f"@OK 200 {int(T0)}", answers[1])
+        self.assertTrue(answers[2].startswith(f"@DOWN 200 {int(T0)} "))
+        self.assertEqual([5], [p["id"] for p in json.loads(answers[2].split(" ", 3)[3])["packets"]])
+        self.assertIn("плата: boot ok", lines)
+        self.assertEqual(5, len(core.rows))
+
+    def test_auto_port_search(self):
+        class P:
+            def __init__(self, device, vid, pid):
+                self.device, self.vid, self.pid, self.description = device, vid, pid, "порт"
+        one = [P("COM3", None, None), P("COM8", 0x303A, 0x1001)]
+        self.assertEqual(("COM8", ""), ms.find_port("auto", lambda: one))
+        self.assertEqual(("COM5", ""), ms.find_port("COM5", lambda: one))
+        port, text = ms.find_port("auto", lambda: one[:1])
+        self.assertIsNone(port)
+        self.assertIn("COM3", text)
+        port, text = ms.find_port("auto", lambda: one + [P("COM9", 0x303A, 0x1001)])
+        self.assertIsNone(port)
+        self.assertIn("--serial COM5", text)
+        self.assertIn("Arduino IDE", ms.open_error_text("COM8", PermissionError(13, "Access is denied.")))
+
+
 if __name__ == "__main__":
     unittest.main()

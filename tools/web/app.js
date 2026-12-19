@@ -24,7 +24,7 @@ function emptyRow(body, cols, text) {
 function showGateway(g) {
   const el = $("gateway");
   if (g.online) {
-    el.textContent = "шлюз на связи";
+    el.textContent = "шлюз на связи" + (g.channel ? " (" + g.channel + ")" : "");
     el.className = "badge on";
   } else if (g.last_poll_ago === null) {
     el.textContent = "шлюз ещё не обращался";
@@ -65,7 +65,7 @@ function showCommands(list) {
 function showRows(rows) {
   const body = $("rows");
   body.replaceChildren();
-  if (rows.length === 0) return emptyRow(body, 6, "замеров пока нет");
+  if (rows.length === 0) return emptyRow(body, 7, "замеров пока нет");
   for (const r of rows) {
     const tr = document.createElement("tr");
     cell(tr, r.device);
@@ -74,6 +74,7 @@ function showRows(rows) {
     cell(tr, r.values.join(", "));
     cell(tr, r.battery);
     cell(tr, r.rssi === null || r.rssi === undefined ? "-" : r.rssi + (r.snr === null || r.snr === undefined ? "" : " / SNR " + r.snr));
+    cell(tr, r.source || "-");
     body.appendChild(tr);
   }
 }
