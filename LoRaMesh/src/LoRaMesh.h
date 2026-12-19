@@ -3,6 +3,7 @@
 #pragma once
 
 #include "config.h"
+#include "dedup.h"
 #include "packet.h"
 #include "payloads.h"
 #include "platform.h"
