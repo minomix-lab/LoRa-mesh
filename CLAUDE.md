@@ -25,7 +25,7 @@ LilyGo T3S3 SX1262 (ESP32-S3), три платы, в Arduino IDE плата «Li
 - В проекте работают два агента (пользователя и его друга, разные аккаунты). Менять только файлы, названные в задании; второй агент работает в своей рабочей копии (`claude --worktree имя`, ветка `worktree-имя`), сливает в main агент пользователя после прогона проверок. Закончив задачу, дописать раздел «Сделано» ниже.
 
 ## Команды
-- Проверки на компьютере: `cmd //c tests\\run_tests.bat nopause` (нужен g++ из WinLibs, ставился через winget); заглушка сервера: `python -B -m unittest discover -s tools -p "test_*.py"`.
+- Проверки на компьютере: `cmd //c tests\\run_tests.bat nopause` (нужны g++ из WinLibs, ставился через winget, и ArduinoJson 7 в `Documents\Arduino\libraries`); заглушка сервера: `python -B -m unittest discover -s tools -p "test_*.py"`.
 - Сборка примера тем же сборщиком, что в Arduino IDE:
   `"/c/Program Files/Arduino IDE/resources/app/lib/backend/resources/arduino-cli.exe" compile -b esp32:esp32:lilygo_t3s3:CDCOnBoot=cdc,Revision=Radio_SX1262 LoRaMesh/examples/<Пример>` (библиотека берётся по ссылке из `Documents\Arduino\libraries`).
 
@@ -39,6 +39,8 @@ LilyGo T3S3 SX1262 (ESP32-S3), три платы, в Arduino IDE плата «Li
 - B2 сетевой узел: круг `node.h`, часы и память во сне `platform_esp`, фасад `LoRaMesh` (begin, loop, события, счётчики), пример `Node`, ручная проверка 3 (ждёт плат).
 - План на две платы до пн 21.12: проверки на трёх платах идут в варианте «а» на двух (лист - шлюз напрямую), полные - в списке «Догнать в понедельник» (раздел 0 плана); ручная проверка 3а.
 - Проверка 3а прошла 19.12. B3 заглушка сервера `tools/mock_server.py`: приём `/uplink`, команды через `/downlink`, веб-панель http://localhost:8080, проверки `tools/test_mock_server.py` (18).
+- B4 очередь шлюза `uplink.h`: base64, JSON для сервера, паузы повторов, разбор команд с сервера (ArduinoJson 7), проверки `test_uplink.cpp`.
+- C1 память листа во сне `leaf_state.h`: замеры, номер пакета, выполненные команды, контрольная сумма; проверки `test_leaf_state.cpp`.
 
 ## Дальше по плану
 **Работать строго по `docs/План реализации.md`**: следующая задача - первая без `[x]`. Там же правила «перед задачей» и «после задачи». После задачи отметить `[x]` и дописать строку в «Сделано».
