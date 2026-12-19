@@ -51,8 +51,12 @@ public:
     void onForwardEvent(Forwarder::Listener fn, void* ctx = nullptr) { fwd_.setListener(fn, ctx); }
     void setRxFilter(RxFilter fn, void* ctx = nullptr) { filter_ = fn; filterCtx_ = ctx; }
 
+    // Роль в заголовках своих пакетов (по умолчанию «сетевой узел»).
+    void setRole(Role r) { role_ = r; }
+    Role role() const { return role_; }
+
     // Заголовок своего нового пакета: сеть, номер устройства, следующий
-    // номер пакета, роль «сетевой узел», H_нач прыжков.
+    // номер пакета, роль, H_нач прыжков.
     Header newHeader(PacketType type);
     // Отправить свой пакет (после проверки канала и доли эфира).
     bool send(const uint8_t* data, size_t len, uint32_t delayMs = 0) {
@@ -71,6 +75,7 @@ private:
     Forwarder fwd_;
     Stats stats_;
     uint16_t seq_ = 0;
+    Role role_ = Role::Node;
     uint32_t lastExpireMs_ = 0;
     PacketHandler handler_ = nullptr;
     void* handlerCtx_ = nullptr;

@@ -5,9 +5,6 @@
 
 using namespace loramesh;
 
-#define TEST_ASSERT_EQUAL_STRING(e, a) \
-    CHECK_(strcmp((e), (a)) == 0, "строки различаются: " #e " и " #a)
-
 static char json[Uplink::kJsonSize];
 
 // Пакет из заметки: сеть 1, замеры, лист, устройство 3, номер 4626...

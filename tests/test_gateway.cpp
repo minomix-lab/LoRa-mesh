@@ -1,0 +1,294 @@
+// Проверки шлюза (gateway.h): узел - шлюз - заглушка сервера.
+// Запуск: tests/run_tests.bat
+#include <stdio.h>
+#include <string.h>
+
+#include "check.h"
+#include "fakes.h"
+
+#include "gateway.h"
+#include "node.h"
+#include "payloads.h"
+
+using namespace loramesh;
+using namespace fake;
+
+namespace {
+
+// Заглушка сервера: запоминает запросы, отвечает заданными кодами.
+class FakeServer : public IServerLink {
+public:
+    bool online = true;
+    int uplinkCode = 200;
+    int downlinkCode = 200;
+    uint32_t unixTime = 0;
+    char downlinkBody[2048] = "{\"packets\":[]}";
+
+    int posts = 0;
+    int gets = 0;
+    char lastPost[Uplink::kJsonSize] = {};
+    char lastQuery[256] = {};
+
+    bool connected() override { return online; }
+    int postUplink(const char* json, size_t len) override {
+        ++posts;
+        if (len >= sizeof(lastPost)) len = sizeof(lastPost) - 1;
+        memcpy(lastPost, json, len);
+        lastPost[len] = 0;
+        return uplinkCode;
+    }
+    int getDownlink(const char* path, char* out, size_t cap, size_t& outLen) override {
+        ++gets;
+        snprintf(lastQuery, sizeof(lastQuery), "%s", path);
+        outLen = strlen(downlinkBody);
+        if (outLen >= cap) outLen = cap - 1;
+        memcpy(out, downlinkBody, outLen);
+        out[outLen] = 0;
+        return downlinkCode;
+    }
+    uint32_t serverUnixTime() override { return unixTime; }
+    const char* name() const override { return "заглушка"; }
+};
+
+// Узел 0 (датчик) и шлюз 1 слышат друг друга.
+struct Bench {
+    FakeTime t;
+    FakeMedium medium{t};
+    FakeClock clock0{t, 11}, clock1{t, 22};
+    FakeRadio radio0{medium, 0}, radio1{medium, 1};
+    Config cfg0, cfg1;
+    Node* node0;
+    Node* gwNode;
+    FakeServer server;
+    Uplink* uplink;
+    DownlinkParser* parser;
+    Gateway* gw;
+    uint32_t gotAtSensor = 0;   // сколько новых пакетов принял узел 0
+    PacketType lastAtSensor = PacketType::Data;
+
+    Bench() {
+        medium.link(0, 1, -50);
+        cfg0.deviceId = 7;
+        cfg1.deviceId = 1;
+        node0 = new Node(cfg0, clock0, radio0);
+        gwNode = new Node(cfg1, clock1, radio1);
+        uplink = new Uplink(cfg1);
+        parser = new DownlinkParser();
+        gw = new Gateway(cfg1, clock1, *gwNode, server, *uplink, *parser);
+        node0->begin();
+        gwNode->begin();
+        gw->begin();
+        gwNode->onPacket([](const ReceivedPacket& p, void* c) {
+            static_cast<Bench*>(c)->gw->onReceived(p);
+        }, this);
+        node0->onPacket([](const ReceivedPacket& p, void* c) {
+            Bench* b = static_cast<Bench*>(c);
+            if (p.result == RxResult::Queued || p.result == RxResult::LastHop) {
+                ++b->gotAtSensor;
+                b->lastAtSensor = p.header.type;
+            }
+        }, this);
+    }
+    ~Bench() {
+        delete gw;
+        delete parser;
+        delete uplink;
+        delete gwNode;
+        delete node0;
+    }
+
+    void run(uint32_t ms) {
+        for (uint32_t k = 0; k < ms; ++k) {
+            ++t.ms;
+            medium.tick();
+            node0->loop();
+            gwNode->loop();
+            gw->loop();
+        }
+    }
+
+    void sensorSends() {
+        Header h = node0->newHeader(PacketType::UserData);
+        const uint8_t payload[] = {1, 2, 3};
+        UserData u;
+        u.data = payload;
+        u.dataLen = sizeof(payload);
+        uint8_t buf[kMaxPacket];
+        const size_t len = encodeUserData(h, u, buf, sizeof(buf));
+        node0->send(buf, len);
+    }
+};
+
+// Команда от сервера в base64 - как её прислала бы заглушка.
+void commandJson(char* out, size_t cap, int32_t id, uint16_t target) {
+    Header h;
+    h.net = Config().netId;
+    h.type = PacketType::Command;
+    h.role = Role::Gateway;
+    h.device = 0;
+    h.seq = 500;
+    h.hops = 4;
+    Command c;
+    c.target = target;
+    c.id = static_cast<uint16_t>(id);
+    c.code = CommandCode::ReportState;
+    uint8_t buf[kMaxPacket];
+    const size_t len = encodeCommand(h, c, buf, sizeof(buf));
+    char b64[400];
+    base64::encode(buf, len, b64, sizeof(b64));
+    snprintf(out, cap, "{\"packets\":[{\"id\":%ld,\"data\":\"%s\"}]}", static_cast<long>(id), b64);
+}
+
+}  // namespace
+
+// Новый пакет из эфира уходит на сервер, роль в своих пакетах - «шлюз».
+void test_packet_reaches_server() {
+    Bench b;
+    TEST_ASSERT_TRUE(b.gwNode->newHeader(PacketType::Data).role == Role::Gateway);
+    b.sensorSends();
+    b.run(3000);
+    TEST_ASSERT_EQUAL(1, b.gw->stats().queued);
+    TEST_ASSERT_EQUAL(1, b.server.posts);
+    TEST_ASSERT_EQUAL(1, b.gw->stats().uplinkOk);
+    TEST_ASSERT_EQUAL(0, static_cast<int>(b.uplink->size()));
+    TEST_ASSERT_TRUE(strstr(b.server.lastPost, "\"gateway\":1") != nullptr);
+    TEST_ASSERT_TRUE(strstr(b.server.lastPost, "\"rssi\":-50") != nullptr);
+    // Времени нет - received_at пустое.
+    TEST_ASSERT_TRUE(strstr(b.server.lastPost, "\"received_at\":null") != nullptr);
+}
+
+// В-11: тот же пакет, услышанный снова, второй раз на сервер не идёт.
+void test_repeat_not_sent_twice() {
+    Bench b;
+    b.sensorSends();
+    b.run(3000);
+    // Узел 0 передаёт копию того же пакета (как будто его повторил сосед).
+    uint8_t buf[kMaxPacket];
+    Header h = b.node0->newHeader(PacketType::UserData);
+    h.seq = static_cast<uint16_t>(h.seq - 1);  // тот же номер, что у первого
+    UserData u;
+    const uint8_t payload[] = {1, 2, 3};
+    u.data = payload;
+    u.dataLen = sizeof(payload);
+    const size_t len = encodeUserData(h, u, buf, sizeof(buf));
+    b.radio0.send(buf, len);
+    b.run(3000);
+    TEST_ASSERT_EQUAL(1, b.gw->stats().queued);
+    TEST_ASSERT_EQUAL(1, b.server.posts);
+}
+
+// Сервер недоступен: пакет ждёт в очереди и уходит, когда связь вернулась.
+void test_offline_then_online() {
+    Bench b;
+    b.server.online = false;
+    b.sensorSends();
+    b.run(3000);
+    TEST_ASSERT_EQUAL(0, b.server.posts);
+    TEST_ASSERT_EQUAL(1, static_cast<int>(b.uplink->size()));
+    b.server.online = true;
+    b.run(100);
+    TEST_ASSERT_EQUAL(1, b.server.posts);
+    TEST_ASSERT_EQUAL(0, static_cast<int>(b.uplink->size()));
+}
+
+// В-15: ошибка сервера - повтор через паузу; В-14: 400 - пачка выброшена.
+void test_retry_and_reject() {
+    Bench b;
+    b.server.uplinkCode = 503;
+    b.sensorSends();
+    for (int k = 0; k < 3000 && b.server.posts == 0; ++k) b.run(1);
+    TEST_ASSERT_EQUAL(1, b.server.posts);
+    TEST_ASSERT_EQUAL(1, static_cast<int>(b.uplink->size()));
+    b.run(900);
+    TEST_ASSERT_EQUAL(1, b.server.posts);  // пауза t_повт.мин ещё не прошла
+    b.server.uplinkCode = 400;
+    b.run(200);
+    TEST_ASSERT_EQUAL(2, b.server.posts);
+    TEST_ASSERT_EQUAL(0, static_cast<int>(b.uplink->size()));
+    TEST_ASSERT_EQUAL(2, b.gw->stats().uplinkFail);
+}
+
+// Опрос раз в T_опр: команда с сервера уходит в эфир и доходит до узла,
+// в следующем опросе шлюз сообщает «sent».
+void test_downlink_to_air_and_report() {
+    Bench b;
+    commandJson(b.server.downlinkBody, sizeof(b.server.downlinkBody), 17, 7);
+    b.run(10);
+    TEST_ASSERT_EQUAL(1, b.server.gets);
+    TEST_ASSERT_EQUAL_STRING("/downlink?gateway=1", b.server.lastQuery);
+    TEST_ASSERT_EQUAL(1, b.gw->stats().downlinkAir);
+    strcpy(b.server.downlinkBody, "{\"packets\":[]}");
+    b.run(3000);
+    TEST_ASSERT_EQUAL(1, b.gotAtSensor);
+    TEST_ASSERT_TRUE(b.lastAtSensor == PacketType::Command);
+    b.run(Config().pollPeriodMs);
+    TEST_ASSERT_EQUAL(2, b.server.gets);
+    TEST_ASSERT_EQUAL_STRING("/downlink?gateway=1&sent=17", b.server.lastQuery);
+}
+
+// Н-17: испорченный пакет с сервера в эфир не идёт, сервер узнаёт «rejected».
+void test_bad_downlink_rejected() {
+    Bench b;
+    strcpy(b.server.downlinkBody, "{\"packets\":[{\"id\":5,\"data\":\"!!!\"}]}");
+    b.run(10);
+    TEST_ASSERT_EQUAL(1, b.gw->stats().downlinkBad);
+    TEST_ASSERT_EQUAL(0, b.gw->stats().downlinkAir);
+    strcpy(b.server.downlinkBody, "{\"packets\":[]}");
+    b.run(3000);
+    TEST_ASSERT_EQUAL(0, b.gotAtSensor);
+    b.run(Config().pollPeriodMs);
+    TEST_ASSERT_EQUAL_STRING("/downlink?gateway=1&rejected=5", b.server.lastQuery);
+}
+
+// Т-02 и Т-01: времени нет, сервер его сообщил - шлюз ставит часы и сразу
+// рассылает маяк; следующий маяк - через T_мая.
+void test_time_from_server_and_beacon() {
+    Bench b;
+    b.server.unixTime = 1798000000;
+    b.run(10);
+    TEST_ASSERT_TRUE(b.gw->hasTime());
+    b.run(3000);
+    TEST_ASSERT_EQUAL(1, b.gw->stats().beacons);
+    TEST_ASSERT_EQUAL(1, b.gotAtSensor);
+    TEST_ASSERT_TRUE(b.lastAtSensor == PacketType::Beacon);
+    const uint32_t t = b.gw->unixTime();
+    TEST_ASSERT_TRUE(t >= 1798000003 && t <= 1798000004);
+    // Пакет с известным временем приёма.
+    b.sensorSends();
+    b.run(3000);
+    TEST_ASSERT_TRUE(strstr(b.server.lastPost, "\"received_at\":\"20") != nullptr);
+}
+
+// Точное время из интернета важнее времени сервера.
+void test_ntp_wins_over_server_time() {
+    Bench b;
+    b.gw->setUnixTime(1798000000);
+    b.server.unixTime = 1700000000;
+    b.run(10);
+    TEST_ASSERT_TRUE(b.gw->unixTime() >= 1798000000);
+}
+
+// Подтверждения, маяки и запросы времени на сервер не идут.
+void test_only_server_types() {
+    TEST_ASSERT_TRUE(goesToServer(PacketType::Data));
+    TEST_ASSERT_TRUE(goesToServer(PacketType::CommandResult));
+    TEST_ASSERT_TRUE(goesToServer(PacketType::UserData));
+    TEST_ASSERT_FALSE(goesToServer(PacketType::Beacon));
+    TEST_ASSERT_FALSE(goesToServer(PacketType::Ack));
+    TEST_ASSERT_FALSE(goesToServer(PacketType::Command));
+    TEST_ASSERT_FALSE(goesToServer(PacketType::TimeRequest));
+}
+
+int main() {
+    UNITY_BEGIN();
+    RUN_TEST(test_packet_reaches_server);
+    RUN_TEST(test_repeat_not_sent_twice);
+    RUN_TEST(test_offline_then_online);
+    RUN_TEST(test_retry_and_reject);
+    RUN_TEST(test_downlink_to_air_and_report);
+    RUN_TEST(test_bad_downlink_rejected);
+    RUN_TEST(test_time_from_server_and_beacon);
+    RUN_TEST(test_ntp_wins_over_server_time);
+    RUN_TEST(test_only_server_types);
+    return UNITY_END();
+}

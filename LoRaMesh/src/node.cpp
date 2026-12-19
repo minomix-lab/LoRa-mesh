@@ -47,7 +47,7 @@ Header Node::newHeader(PacketType type) {
     Header h;
     h.net = cfg_.netId;
     h.type = type;
-    h.role = Role::Node;
+    h.role = role_;
     h.device = cfg_.deviceId;
     h.seq = seq_++;
     h.hops = cfg_.initialHops > kMaxHops ? kMaxHops : cfg_.initialHops;

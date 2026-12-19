@@ -28,6 +28,8 @@ inline void fail(const char* file, int line, const char* what) {
 #define TEST_ASSERT_EQUAL_UINT32(e, a) TEST_ASSERT_EQUAL((uint32_t)(e), (uint32_t)(a))
 #define TEST_ASSERT_EQUAL_UINT8_ARRAY(e, a, n) \
     CHECK_(memcmp((e), (a), (n)) == 0, "байты различаются: " #e " и " #a)
+#define TEST_ASSERT_EQUAL_STRING(e, a) \
+    CHECK_(strcmp((e), (a)) == 0, "строки различаются: " #e " и " #a)
 
 #define UNITY_BEGIN() (printf("Проверки:\n"), 0)
 #define RUN_TEST(fn)                                                   \
