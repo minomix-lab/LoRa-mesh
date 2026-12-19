@@ -226,8 +226,11 @@ public:
         has_ = true;
     }
 
+    // Сохранённые байты: проверки портят их, чтобы изобразить сбой.
+    uint8_t* raw() { return mem_; }
+
 private:
-    uint8_t mem_[512] = {};
+    uint8_t mem_[2048] = {};  // как RtcStorage::kCapacity на ESP32
     bool has_ = false;
 };
 
