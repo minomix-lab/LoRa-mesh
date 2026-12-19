@@ -6,6 +6,7 @@
 
 #include <Arduino.h>
 
+#include "leaf_state.h"
 #include "platform.h"
 
 namespace loramesh {
@@ -22,10 +23,18 @@ public:
 // При выключении питания стирается.
 class RtcStorage : public IStorage {
 public:
-    static constexpr size_t kCapacity = 480;  // байт
+#if defined(ESP8266)
+    static constexpr size_t kCapacity = 504;   // байт: 512 минус заголовок блока
+#else
+    static constexpr size_t kCapacity = 2048;  // байт из 8 КБ памяти часов ESP32
+#endif
     bool load(void* data, size_t size) override;
     void save(const void* data, size_t size) override;
 };
+
+// Память листа (leaf_state.h) обязана помещаться в память во сне.
+static_assert(LeafState::kStoredSize <= RtcStorage::kCapacity,
+              "состояние листа не влезает в память во сне: уменьшите N_буф или leafSensors");
 
 }  // namespace loramesh
 
