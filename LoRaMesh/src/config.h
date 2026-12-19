@@ -94,6 +94,9 @@ struct Config {
     static constexpr size_t commandMemory = 8;   // N_ком
     static constexpr size_t rxQueueSize = 8;     // N_оч
     static constexpr size_t maxSensors = 16;     // N_дат
+    // Сколько пакетов ждут передачи дальше. В заметке отдельного имени
+    // нет, взято как N_оч.
+    static constexpr size_t forwardQueueSize = 8;
 
     // --- Питание ---
     uint16_t lowBatteryMv = 3500;       // U_низ
