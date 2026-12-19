@@ -106,6 +106,16 @@ struct Config {
     // Сколько пакетов ждут передачи дальше. В заметке отдельного имени
     // нет, взято как N_оч.
     static constexpr size_t forwardQueueSize = 8;
+    // Сколько пакетов шлюз копит для сервера, пока нет связи (В-13).
+    // В заметке отдельного имени нет; 32 пакета - около 9 КБ памяти.
+    static constexpr size_t uplinkQueueSize = 32;
+    // Сколько пакетов уходит на сервер в одном запросе POST /uplink.
+    static constexpr size_t uplinkBatchSize = 8;
+    // Сколько пакетов шлюз берёт из одного ответа GET /downlink
+    // (остальные сервер пришлёт снова, когда будет повторять команду).
+    static constexpr size_t downlinkMaxPackets = 4;
+    // Память для разбора ответа сервера, байт (выделяется при сборке).
+    static constexpr size_t downlinkJsonPool = 8192;
 
     // --- Питание ---
     uint16_t lowBatteryMv = 3500;       // U_низ

@@ -13,6 +13,14 @@ where g++ >nul 2>nul || (
   goto :end_fail
 )
 set GPP=g++
+rem Библиотека ArduinoJson (разбор ответа сервера): ставится в Arduino IDE через менеджер библиотек.
+set "AJSON=%USERPROFILE%\Documents\Arduino\libraries\ArduinoJson\src"
+if not exist "%AJSON%\ArduinoJson.h" (
+  echo Не найдена библиотека ArduinoJson в папке %AJSON%
+  echo Установите её: Arduino IDE - Инструменты - Управление библиотеками - найти ArduinoJson
+  echo от Benoit Blanchon - Установить. Затем запустите проверки ещё раз.
+  goto :end_fail
+)
 rem Список файлов библиотеки собираем сами: не всякий g++ понимает *.cpp.
 set "SRCS="
 for %%F in (..\LoRaMesh\src\*.cpp) do set SRCS=!SRCS! "%%F"
@@ -22,7 +30,7 @@ for %%T in (test_*.cpp) do (
   echo.
   echo === %%~nT ===
   del build\%%~nT.exe 2>nul
-  %GPP% -std=gnu++17 -Wall -Wextra -I../LoRaMesh/src %%T !SRCS! -o build/%%~nT.exe || set FAILED=1
+  %GPP% -std=gnu++17 -Wall -Wextra -I../LoRaMesh/src -I"%AJSON%" %%T !SRCS! -o build/%%~nT.exe || set FAILED=1
   if exist build\%%~nT.exe (build\%%~nT.exe || set FAILED=1) else set FAILED=1
 )
 echo.
