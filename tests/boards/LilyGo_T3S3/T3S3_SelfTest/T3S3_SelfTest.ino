@@ -17,12 +17,20 @@
 // Ничего не передаёт в эфир, поэтому безопасна и без антенны.
 //
 // Плата в Arduino IDE: «LilyGo T3-S3», Инструменты - Revision - Radio-SX1262.
-// Нужна библиотека RadioLib (менеджер библиотек).
+// Нужна библиотека RadioLib 7.x или 8.x (менеджер библиотек).
+// RadioLib 8 при сборке пишет предупреждение «Use of USB CDC for debug
+// output is not recommended» - это нормально, на работу не влияет.
 
 #include <RadioLib.h>
 #include <SD.h>
 #include <SPI.h>
 #include <Wire.h>
+
+// На T3S3 кабель USB подключён прямо к ESP32-S3: без этого пункта
+// печать уходит не в USB, и монитор порта пуст.
+#if defined(ARDUINO_LILYGO_T3S3_SX1262) && !ARDUINO_USB_CDC_ON_BOOT
+#error "Включите Инструменты - USB CDC On Boot - Enabled"
+#endif
 
 #ifndef LORA_CS
 #error "Выберите в Инструменты - Revision пункт Radio-SX1262"
@@ -160,11 +168,30 @@ void testRadio() {
     static Module module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, SPI);
     static SX1262 radio(&module);
     // Кварц радиочипа 1,8 В; если не вышло - без него.
+#if RADIOLIB_VERSION_MAJOR >= 8
+    // RadioLib 8: настройки одним набором, частота и полоса в герцах.
+    ConfigLoRa_t cfg;
+    cfg.frequency = 869000000;
+    cfg.bandwidth = 125000;
+    cfg.spreadingFactor = 7;
+    cfg.codingRate = 5;
+    cfg.syncWord = 0x25;
+    cfg.power = 14;
+    cfg.preambleLength = 8;
+    radio.tcxoVoltage = RadioLibTCXOVoltage_t::Voltage1V8;
+    int16_t st = radio.begin(cfg);
+    if (st != RADIOLIB_ERR_NONE) {
+        Serial.printf("     с кварцем 1,8 В код %d, пробую без кварца\n", st);
+        radio.tcxoVoltage = RadioLibTCXOVoltage_t::VoltageNone;
+        st = radio.begin(cfg);
+    }
+#else
     int16_t st = radio.begin(869.0, 125.0, 7, 5, 0x25, 14, 8, 1.8);
     if (st != RADIOLIB_ERR_NONE) {
         Serial.printf("     с кварцем 1,8 В код %d, пробую без кварца\n", st);
         st = radio.begin(869.0, 125.0, 7, 5, 0x25, 14, 8, 0);
     }
+#endif
     if (st != RADIOLIB_ERR_NONE) {
         Serial.printf("     код ошибки RadioLib %d\n", st);
         fail("радио не отвечает");
@@ -189,6 +216,8 @@ void setup() {
     delay(500);
     Serial.println();
     Serial.println("=== Проверка платы LilyGo T3S3 SX1262 ===");
+    Serial.printf("RadioLib %d.%d.%d\n", RADIOLIB_VERSION_MAJOR, RADIOLIB_VERSION_MINOR,
+                  RADIOLIB_VERSION_PATCH);
     testChip();
     testLed();
     testButton();

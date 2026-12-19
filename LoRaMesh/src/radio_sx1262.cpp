@@ -1,5 +1,6 @@
 // Радио SX1262 через RadioLib (MIT, Jan Gromes). Приём по прерыванию DIO1
 // с флагом - как в примере RadioLib SX126x_Receive_Interrupt.
+// Собирается и с RadioLib 7.x, и с 8.x (в 8.x другой способ запуска).
 #ifdef ARDUINO
 
 #include "radio_sx1262.h"
@@ -23,18 +24,50 @@ RadioSx1262::RadioSx1262(const BoardPins& pins, const Config& cfg)
       module_(pins.cs, pins.dio1, pins.rst, pins.busy, SPI),
       chip_(&module_) {}
 
+#if RADIOLIB_VERSION_MAJOR >= 8
+// RadioLib 8 задаёт напряжение кварца выбором из списка, а не числом.
+static RadioLibTCXOVoltage_t tcxoFromVolts(float v) {
+    if (v <= 0) return RadioLibTCXOVoltage_t::VoltageNone;
+    if (v < 1.65f) return RadioLibTCXOVoltage_t::Voltage1V6;
+    if (v < 1.75f) return RadioLibTCXOVoltage_t::Voltage1V7;
+    if (v < 2.0f) return RadioLibTCXOVoltage_t::Voltage1V8;
+    if (v < 2.3f) return RadioLibTCXOVoltage_t::Voltage2V2;
+    if (v < 2.55f) return RadioLibTCXOVoltage_t::Voltage2V4;
+    if (v < 2.85f) return RadioLibTCXOVoltage_t::Voltage2V7;
+    if (v < 3.15f) return RadioLibTCXOVoltage_t::Voltage3V0;
+    return RadioLibTCXOVoltage_t::Voltage3V3;
+}
+#endif
+
+int16_t RadioSx1262::startChip(float tcxoVolts) {
+#if RADIOLIB_VERSION_MAJOR >= 8
+    // RadioLib 8: все настройки одним набором, частота и полоса в герцах.
+    ConfigLoRa_t c;
+    c.frequency = static_cast<uint32_t>(cfg_.frequencyMHz * 1000000.0f + 0.5f);
+    c.bandwidth = static_cast<uint32_t>(cfg_.bandwidthKHz * 1000.0f + 0.5f);
+    c.spreadingFactor = cfg_.spreadingFactor;
+    c.codingRate = cfg_.codingRate;
+    c.syncWord = cfg_.syncWord;
+    c.power = cfg_.txPowerDbm;
+    c.preambleLength = cfg_.preambleLength;
+    chip_.tcxoVoltage = tcxoFromVolts(tcxoVolts);
+    return chip_.begin(c);
+#else
+    // RadioLib 7: настройки списком, частота в МГц, полоса в кГц.
+    return chip_.begin(cfg_.frequencyMHz, cfg_.bandwidthKHz, cfg_.spreadingFactor,
+                       cfg_.codingRate, cfg_.syncWord, cfg_.txPowerDbm,
+                       cfg_.preambleLength, tcxoVolts);
+#endif
+}
+
 bool RadioSx1262::begin() {
     lastError_ = 0;
     SPI.begin(pins_.sck, pins_.miso, pins_.mosi, pins_.cs);
-    int16_t st = chip_.begin(cfg_.frequencyMHz, cfg_.bandwidthKHz, cfg_.spreadingFactor,
-                             cfg_.codingRate, cfg_.syncWord, cfg_.txPowerDbm,
-                             cfg_.preambleLength, pins_.tcxoVolts);
+    int16_t st = startChip(pins_.tcxoVolts);
     if (st != RADIOLIB_ERR_NONE && pins_.tcxoVolts > 0) {
         // На части модулей вместо управляемого кварца (TCXO) обычный -
         // пробуем без него.
-        st = chip_.begin(cfg_.frequencyMHz, cfg_.bandwidthKHz, cfg_.spreadingFactor,
-                         cfg_.codingRate, cfg_.syncWord, cfg_.txPowerDbm,
-                         cfg_.preambleLength, 0);
+        st = startChip(0);
     }
     if (st == RADIOLIB_ERR_NONE) st = chip_.setCRC(cfg_.crc ? 2 : 0);
     // Ограничение тока передатчика с запасом (по умолчанию RadioLib - 60 мА).

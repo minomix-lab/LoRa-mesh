@@ -13,7 +13,7 @@
 - `docs/intermediate/` - копии заметок пользователя, не трогать.
 
 ## Железо
-LilyGo T3S3 SX1262 (ESP32-S3), три платы, в Arduino IDE плата «LilyGo T3-S3» (`esp32:esp32:lilygo_t3s3`, ядро esp32 3.3.12). Нет кварца 32 кГц. Радио через RadioLib (7.8.1).
+LilyGo T3S3 SX1262 (ESP32-S3), три платы, в Arduino IDE плата «LilyGo T3-S3» (`esp32:esp32:lilygo_t3s3`, ядро esp32 3.3.12). Нет кварца 32 кГц. Радио через RadioLib (8.0.0 на ноутбуке; код собирается и с 7.x, развилка по `RADIOLIB_VERSION_MAJOR`). В «Инструментах» обязательно `USB CDC On Boot: Enabled`, иначе печать не идёт в USB.
 
 ## Как работать
 - Пользователь - новичок, в коде разобраться не успевает. Объяснять результат простыми словами, по-русски, без синтаксиса; каждый термин пояснять.
@@ -27,7 +27,7 @@ LilyGo T3S3 SX1262 (ESP32-S3), три платы, в Arduino IDE плата «Li
 ## Команды
 - Проверки на компьютере: `cmd //c tests\\run_tests.bat nopause` (нужен g++ из WinLibs, ставился через winget).
 - Сборка примера тем же сборщиком, что в Arduino IDE:
-  `"/c/Program Files/Arduino IDE/resources/app/lib/backend/resources/arduino-cli.exe" compile -b esp32:esp32:lilygo_t3s3 LoRaMesh/examples/<Пример>` (библиотека берётся по ссылке из `Documents\Arduino\libraries`).
+  `"/c/Program Files/Arduino IDE/resources/app/lib/backend/resources/arduino-cli.exe" compile -b esp32:esp32:lilygo_t3s3:CDCOnBoot=cdc,Revision=Radio_SX1262 LoRaMesh/examples/<Пример>` (библиотека берётся по ссылке из `Documents\Arduino\libraries`).
 
 ## Сделано
 - Сборка и разбор пакета: заголовок 7 байт, маяк, коды 1-2 байта, пакет замеров (`packet.h`), проверки `tests/test_packet.cpp`, пример `PacketDemo`.

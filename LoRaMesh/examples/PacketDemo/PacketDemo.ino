@@ -4,6 +4,12 @@
 
 #include <LoRaMesh.h>
 
+// На T3S3 кабель USB подключён прямо к ESP32-S3: без этого пункта
+// печать уходит не в USB, и монитор порта пуст.
+#if defined(ARDUINO_LILYGO_T3S3_SX1262) && !ARDUINO_USB_CDC_ON_BOOT
+#error "Включите Инструменты - USB CDC On Boot - Enabled"
+#endif
+
 using namespace loramesh;
 
 void setup() {

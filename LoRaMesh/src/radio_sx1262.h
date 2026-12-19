@@ -1,5 +1,5 @@
 // Радио SX1262 через библиотеку RadioLib (MIT, автор Jan Gromes,
-// github.com/jgromes/RadioLib). Реализует IRadio из platform.h.
+// github.com/jgromes/RadioLib), версии 7.x и 8.x. Реализует IRadio из platform.h.
 // Только для платы: на компьютере файл пустой.
 #pragma once
 
@@ -33,6 +33,7 @@ public:
 
 private:
     void listen();  // снова слушать эфир
+    int16_t startChip(float tcxoVolts);  // запуск чипа (разный в RadioLib 7 и 8)
 
     const BoardPins& pins_;
     const Config& cfg_;
