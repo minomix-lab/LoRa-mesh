@@ -3,6 +3,7 @@
 """
 import base64
 import json
+import random
 import threading
 import unittest
 import urllib.error
@@ -640,6 +641,90 @@ class OverUsb(unittest.TestCase):
         self.assertIsNone(port)
         self.assertIn("--serial COM5", text)
         self.assertIn("Arduino IDE", ms.open_error_text("COM8", PermissionError(13, "Access is denied.")))
+
+
+
+class Garbage(unittest.TestCase):
+    """T2: случайный JSON, base64 и строки USB не роняют заглушку: ответ 400
+    или 200 с подсчётом bad, состояние остаётся годным."""
+
+    SEEDS = (1, 20261221, 0xC0FFEE)
+
+    def random_value(self, rnd, depth=0):
+        kind = rnd.randrange(8 if depth < 3 else 5)
+        if kind == 0:
+            return rnd.randint(-2**40, 2**40)
+        if kind == 1:
+            return rnd.choice([None, True, False, 1.5, float("1e308")])
+        if kind == 2:
+            return "".join(chr(rnd.randrange(0x20, 0x500)) for _ in range(rnd.randrange(20)))
+        if kind == 3:  # base64 - правильный или испорченный пакет
+            pkt = bytes(rnd.randrange(256) for _ in range(rnd.randrange(300)))
+            text = b64(pkt)
+            if text and rnd.random() < 0.5:
+                i = rnd.randrange(len(text))
+                text = text[:i] + rnd.choice("!*=-_ \n") + text[i + 1:]
+            return text
+        if kind == 4:
+            return b64(data_packet(rnd.randrange(65536), rnd.randrange(65536), rnd.randrange(2**32),
+                                   10 * rnd.randrange(1, 256), [(1, [rnd.randrange(65536)])]))
+        if kind == 5:
+            return [self.random_value(rnd, depth + 1) for _ in range(rnd.randrange(4))]
+        keys = ["packets", "data", "gateway", "received_at", "rssi", "snr", "x", "reports", "id", "status"]
+        return {rnd.choice(keys): self.random_value(rnd, depth + 1) for _ in range(rnd.randrange(5))}
+
+    def check_state(self, core):
+        json.dumps(core.state(T0), ensure_ascii=False)  # панель по-прежнему строится
+        core.export_table()
+
+    def test_random_uplink(self):
+        for seed in self.SEEDS:
+            rnd = random.Random(seed)
+            core, _ = quiet_server()
+            for _ in range(2000):
+                body = self.random_value(rnd)
+                if rnd.random() < 0.6:
+                    items = [{"data": self.random_value(rnd) if rnd.random() < 0.3 else
+                              b64(bytes(rnd.randrange(256) for _ in range(rnd.randrange(260)))),
+                              "received_at": self.random_value(rnd), "rssi": self.random_value(rnd),
+                              "snr": self.random_value(rnd)} for _ in range(rnd.randrange(4))]
+                    body = {"gateway": self.random_value(rnd), "packets": items}
+                text = json.dumps(body)
+                if rnd.random() < 0.3:  # порча самого текста
+                    i = rnd.randrange(len(text) + 1)
+                    text = text[:i] + chr(rnd.randrange(0x20, 0x7F)) + text[i:]
+                code, reply = ms.process_uplink(core, text.encode(), T0)
+                self.assertIn(code, (200, 400), (seed, text))
+                if code == 200:
+                    self.assertEqual({"accepted", "duplicates", "bad"}, set(reply))
+            self.check_state(core)
+
+    def test_random_bytes_body(self):
+        rnd = random.Random(7)
+        core, _ = quiet_server()
+        for _ in range(3000):
+            data = bytes(rnd.randrange(256) for _ in range(rnd.randrange(200)))
+            code, _ = ms.process_uplink(core, data, T0)
+            self.assertEqual(400, ms.process_uplink(core, b"\xff\xfe", T0)[0])
+            self.assertIn(code, (200, 400))
+
+    def test_random_downlink_queries_and_usb_lines(self):
+        for seed in self.SEEDS:
+            rnd = random.Random(seed)
+            core, _ = quiet_server()
+            core.queue_command(1, "status", T0)
+            alphabet = "/downlink?gateway=&sent=,rejected=restarted=1x%0-9 \t@#"
+            for _ in range(2000):
+                q = "".join(rnd.choice(alphabet) for _ in range(rnd.randrange(60)))
+                code, reply = ms.process_downlink_get(core, q, T0)
+                self.assertIn(code, (200, 400, 404), q)
+                if code == 200:
+                    self.assertIsInstance(reply["packets"], list)
+                line = rnd.choice(["@UP ", "@POLL ", "@HELLO ", "@", ""]) + "".join(
+                    chr(rnd.randrange(0x20, 0x500)) for _ in range(rnd.randrange(80)))
+                out = ms.handle_serial_line(core, line, T0)
+                self.assertTrue(out is None or out.startswith("@"), line)
+            self.check_state(core)
 
 
 if __name__ == "__main__":

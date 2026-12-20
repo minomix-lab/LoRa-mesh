@@ -2,6 +2,8 @@
 
 #include <string.h>
 
+#include "commands.h"
+
 namespace loramesh {
 
 static_assert(LeafState::kBufferSize > 0 && LeafState::kBufferSize <= 65535, "N_буф: от 1 до 65535");
@@ -38,10 +40,22 @@ void LeafState::reset(IClock& clock, const Config& cfg) {
     d_.sendPeriodMs = cfg.sendPeriodMs;
 }
 
+namespace {
+
+// Период ставят только настройка (cfg) и команда (в пределах kMinPeriodSec..kMaxPeriodSec).
+bool periodOk(uint32_t ms, uint32_t cfgMs) {
+    return ms == cfgMs || (ms >= kMinPeriodSec * 1000UL && ms <= kMaxPeriodSec * 1000UL);
+}
+
+}  // namespace
+
 // Поля, которые не может испортить сама программа: защита на случай,
 // если испорченные байты случайно дали верную сумму.
-bool LeafState::valid() const {
+bool LeafState::valid(const Config& cfg) const {
     if (d_.head >= kBufferSize || d_.count > kBufferSize) return false;
+    // Период 0 - лист просыпался бы каждую секунду; 49 суток - молчал бы (T2).
+    if (!periodOk(d_.measurePeriodMs, cfg.measurePeriodMs) || !periodOk(d_.sendPeriodMs, cfg.sendPeriodMs))
+        return false;
     if (d_.commandNext >= kCommands || d_.commandCount > kCommands) return false;
     if (d_.sensorCount > kSensors) return false;
     for (size_t i = 0; i < d_.commandCount; ++i) {
@@ -62,7 +76,7 @@ LeafState::LoadResult LeafState::load(IStorage& storage, IClock& clock, const Co
         reset(clock, cfg);
         return LoadResult::OtherVersion;
     }
-    if (d_.crc != crcOf(d_) || !valid()) {
+    if (d_.crc != crcOf(d_) || !valid(cfg)) {
         reset(clock, cfg);
         return LoadResult::Corrupted;
     }

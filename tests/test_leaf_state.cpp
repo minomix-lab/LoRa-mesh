@@ -252,6 +252,48 @@ void test_sensors_change_clears_buffer() {
     TEST_ASSERT_FALSE(s.setSensors(many, w, static_cast<uint8_t>(LeafState::kSensors + 1)));
 }
 
+// T2: память с верной суммой, но периодом, которого не может поставить ни
+// настройка, ни команда (0, 1 мс, 49 суток), - испорчена: иначе лист
+// просыпался бы каждую секунду или замолчал. Период из настройки (даже
+// короче 10 с, как у стенда) и из команды - цел.
+void test_impossible_period_is_corrupted() {
+    FakeTime t;
+    FakeClock clock(t);
+    FakeStorage st;
+    Config cfg;
+    cfg.measurePeriodMs = 5000;  // как у StandLeaf
+    const uint32_t bad[] = {0, 1, 9999, 86400001UL, 0xFFFFFFFFUL};
+    for (uint32_t v : bad) {
+        for (int which = 0; which < 2; ++which) {
+            LeafState a;
+            a.reset(clock, cfg);
+            a.push(sample(1, 1));
+            if (which == 0) a.setMeasurePeriodMs(v); else a.setSendPeriodMs(v);
+            a.save(st);
+            LeafState b;
+            TEST_ASSERT_TRUE(b.load(st, clock, cfg) == LeafState::LoadResult::Corrupted);
+            TEST_ASSERT_EQUAL(cfg.measurePeriodMs, b.measurePeriodMs());
+            TEST_ASSERT_EQUAL(cfg.sendPeriodMs, b.sendPeriodMs());
+        }
+    }
+    const uint32_t good[] = {10000, 120000, 86400000UL};
+    for (uint32_t v : good) {
+        LeafState a;
+        a.reset(clock, cfg);
+        a.setMeasurePeriodMs(v);
+        a.setSendPeriodMs(v);
+        a.save(st);
+        LeafState b;
+        TEST_ASSERT_TRUE(b.load(st, clock, cfg) == LeafState::LoadResult::Restored);
+        TEST_ASSERT_EQUAL(v, b.sendPeriodMs());
+    }
+    LeafState a;
+    a.reset(clock, cfg);  // 5000 мс из настройки
+    a.save(st);
+    LeafState b;
+    TEST_ASSERT_TRUE(b.load(st, clock, cfg) == LeafState::LoadResult::Restored);
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_fits_rtc_memory);
@@ -265,5 +307,6 @@ int main() {
     RUN_TEST(test_seq_grows_across_sleeps);
     RUN_TEST(test_commands_ring);
     RUN_TEST(test_sensors_change_clears_buffer);
+    RUN_TEST(test_impossible_period_is_corrupted);
     return UNITY_END();
 }
