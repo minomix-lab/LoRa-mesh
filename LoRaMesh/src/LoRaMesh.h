@@ -7,6 +7,7 @@
 #pragma once
 
 #include "airtime.h"
+#include "commands.h"
 #include "config.h"
 #include "dedup.h"
 #include "forwarder.h"
@@ -20,6 +21,7 @@
 #include "gateway_net.h"   // только на плате
 #include "leaf.h"
 #include "leaf_state.h"
+#include "mailbox.h"
 #include "uplink.h"
 
 #ifdef ARDUINO
@@ -45,6 +47,14 @@ public:
     }
     // Только для проверок на столе: не слышать часть пакетов.
     void setRxFilter(Node::RxFilter fn, void* ctx = nullptr) { node_.setRxFilter(fn, ctx); }
+
+    // Команды (commands.h): «пришла команда» этому узлу - программа может
+    // выполнить её сама; свои данные разработчика; события про ящики.
+    // Команда 6 «перезагрузиться» - loop() перезагружает плату сам, когда
+    // результат ушёл (у шлюза - когда дошёл до сервера).
+    void onCommand(CommandHandler fn, void* ctx = nullptr) { node_.onCommand(fn, ctx); }
+    void onUserData(UserDataHandler fn, void* ctx = nullptr) { node_.onUserData(fn, ctx); }
+    void onEvent(Node::EventListener fn, void* ctx = nullptr) { node_.onEvent(fn, ctx); }
 
     // Заголовок своего нового пакета и отправка.
     Header newHeader(PacketType type) { return node_.newHeader(type); }
@@ -111,6 +121,12 @@ public:
 
     // События листа (отправил, подтвердили, повтор...) - для печати.
     void onEvent(Leaf::Listener fn, void* ctx = nullptr) { leaf_.setListener(fn, ctx); }
+    // «Пришла команда» (commands.h): программа может выполнить её сама.
+    // Команда 6 «перезагрузиться» - runSession перезагружает плату сам,
+    // когда результат отправлен.
+    void onCommand(CommandHandler fn, void* ctx = nullptr) { leaf_.onCommand(fn, ctx); }
+    // Включён ли i-й датчик (команда 3 могла выключить): выключенный можно не опрашивать.
+    bool sensorOn(uint8_t i) const { return leaf_.sensorOn(i); }
 
     ResetReason resetReason() const { return reason_; }
     uint32_t wakeCount() const;  // пробуждений с включения питания

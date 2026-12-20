@@ -227,7 +227,39 @@ void onLeafEvent(LeafEvent ev, uint32_t detail, void*) {
         case LeafEvent::TimeJump:
             Serial.printf("часы ушли на %lu с - время замеров пересчитано (Т-06)\n", (unsigned long)detail);
             break;
+        case LeafEvent::CommandDone:
+            Serial.printf("команда %lu: %s\n", (unsigned long)(detail & 0xFFFF),
+                          commandStatusName(static_cast<CommandStatus>(detail >> 16)));
+            break;
+        case LeafEvent::CommandRepeat:
+            Serial.printf("команда %lu уже выполнялась - не выполняю, отправляю результат ещё раз (Н-05)\n",
+                          (unsigned long)detail);
+            break;
+        case LeafEvent::ResultSent:
+            Serial.printf("отправил результат команды %lu\n", (unsigned long)detail);
+            break;
+        case LeafEvent::MoreCommands:
+            Serial.println("у соседа есть ещё команды - слушаю ещё (Н-06)");
+            break;
     }
+}
+
+// Пришла команда: напечатать, какая. Выполняет её библиотека (false);
+// свою команду (код от 64) программа выполнила бы здесь и вернула true.
+bool onCommand(const Command& c, CommandReply&, void*) {
+    Serial.printf("пришла команда %u: %s", c.id, commandName(c.code));
+    uint32_t sec = 0;
+    uint16_t sensor = 0;
+    bool on = false;
+    if ((c.code == CommandCode::SetSamplePeriod || c.code == CommandCode::SetSendPeriod) &&
+        commandPeriodSec(c, sec))
+        Serial.printf(" - %lu с (со следующего сна)", (unsigned long)sec);
+    else if (c.code == CommandCode::SensorOnOff && commandSensor(c, sensor, on))
+        Serial.printf(" - датчик %u %s", sensor, on ? "включить" : "выключить");
+    else if (c.code == CommandCode::Reboot)
+        Serial.print(" - перезагружусь, когда отправлю результат");
+    Serial.println();
+    return false;
 }
 
 void setup() {
@@ -245,6 +277,7 @@ void setup() {
     }
     leaf.setRealSleep(REAL_SLEEP);
     leaf.onEvent(onLeafEvent);
+    leaf.onCommand(onCommand);
     if (esp_reset_reason() != ESP_RST_DEEPSLEEP) {
         Serial.println();
         Serial.printf("Leaf: лист %u, замер раз в %lu с, отправка раз в %lu с, сон %s\n", DEVICE_ID,
@@ -273,11 +306,14 @@ void loop() {
         const int32_t values[2] = {fakeValue(2000, 2500, salt), fakeValue(4000, 6000, salt + 7)};
         uint16_t present = 0x3;  // оба датчика ответили
         if (SIMULATE_SENSOR_FAILURE && esp_random() % 8 == 0) present = 0x1;  // влажность молчит
+        // Датчик, выключенный командой 3, можно не опрашивать (экономия заряда).
+        if (!leaf.sensorOn(1)) present &= ~0x2;
         if (!leaf.addMeasurement(values, present))
             Serial.println("буфер был полон - самый старый замер потерян (В-03)");
         Serial.printf("замер: температура %ld,%02ld °C, влажность ", (long)(values[0] / 100),
                       (long)(values[0] % 100));
         if (present & 0x2) Serial.printf("%ld,%02ld %%\n", (long)(values[1] / 100), (long)(values[1] % 100));
+        else if (!leaf.sensorOn(1)) Serial.println("выключена командой");
         else Serial.println("нет значения (датчик не ответил)");
         lastValues[0] = values[0];
         lastValues[1] = values[1];

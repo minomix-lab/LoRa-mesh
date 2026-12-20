@@ -41,6 +41,14 @@ Leaf::Leaf(const Config& cfg, IClock& clock, IRadio& radio, IStorage& storage)
 
 LeafState::LoadResult Leaf::begin(uint32_t nowSec, bool timeExact, ResetReason reason) {
     const LeafState::LoadResult r = state_.load(storage_, clock_, cfg_);
+    if (r != LeafState::LoadResult::Restored)
+        state_.setStartSec(nowSec);  // память с чистого листа: отсюда «сколько работает»
+    else if (reason != ResetReason::DeepSleep)
+        state_.countReset();  // перезагрузка, а память во сне цела (сброс программы, команда 6)
+    rebootRequested_ = false;
+    clearResults();
+    waitMore_ = false;
+    endResult_ = SessionResult::Running;
     timeSec_ = nowSec;
     baseMs_ = clock_.nowMs();
     exact_ = timeExact;
@@ -104,6 +112,7 @@ uint32_t Leaf::sendPeriodMs() const {
 uint32_t Leaf::nowSec() { return timeSec_ + (clock_.nowMs() - baseMs_) / 1000; }
 
 bool Leaf::measureDue() {
+    if (state_.sampleNow()) return true;  // Н-09: команда «опросить сейчас»
     const uint32_t next = state_.nextMeasureSec();
     if (next == 0) return true;
     const uint32_t now = nowSec();
@@ -145,6 +154,12 @@ bool Leaf::addMeasurement(const int32_t* values, uint16_t present) {
     const int32_t late = static_cast<int32_t>(now - prev);
     const bool onGrid = prev != 0 && late >= -1 && late < static_cast<int32_t>(period);
     uint32_t next = onGrid ? prev + period : now + period;
+    if (state_.sampleNow()) {
+        // Внеочередной замер (Н-09): сетка остаётся прежней, замер сразу уходит.
+        if (prev != 0 && late < -1 && static_cast<uint32_t>(-late) <= period) next = prev;
+        state_.setSampleNow(false);
+        state_.setSendNow(true);
+    }
     if (next == 0) next = 1;  // 0 значит «ещё не мерил»
     state_.setNextMeasureSec(next);
 
@@ -153,7 +168,8 @@ bool Leaf::addMeasurement(const int32_t* values, uint16_t present) {
     m.flags = exact_ ? LeafMeasurement::TimeExact : 0;
     const uint8_t n = state_.sensorCount();
     for (uint8_t i = 0; i < n; ++i) m.value[i] = values != nullptr ? values[i] : 0;
-    m.present = static_cast<uint16_t>(present & ((1u << n) - 1));
+    // Выключенный командой датчик - «нет значения», что бы ни дал скетч.
+    m.present = static_cast<uint16_t>(present & ((1u << n) - 1) & ~static_cast<uint16_t>(state_.sensorsOff()));
     return state_.push(m);
 }
 
@@ -190,6 +206,7 @@ uint32_t Leaf::nextSendSec() {
 
 bool Leaf::sendDue() {
     if (state_.count() == 0) return false;
+    if (state_.sendNow()) return true;  // Н-09: внеочередной замер - сразу отправить
     if (state_.count() >= LeafState::kBufferSize - LeafState::kBufferSize / 8) return true;
     const uint32_t last = state_.lastSendSec();
     const uint32_t now = nowSec();
@@ -217,6 +234,11 @@ bool Leaf::startSession() {
     }
     const uint32_t now = nowSec();
     state_.setLastSendSec(now != 0 ? now : 1);  // 0 значит «не отправлял»
+    state_.setSendNow(false);
+    clearResults();
+    resultTx_ = false;
+    waitMore_ = false;
+    endResult_ = SessionResult::Running;
     ++stats_.sessions;
     result_ = SessionResult::Running;
     phase_ = Phase::Build;
@@ -298,10 +320,11 @@ bool Leaf::buildPacket() {
     return true;
 }
 
-void Leaf::pauseRandom(uint32_t now) {
+void Leaf::pauseRandom(uint32_t now, Phase next) {
     const uint32_t lo = cfg_.forwardDelayMinMs;
     const uint32_t hi = cfg_.forwardDelayMaxMs > lo ? cfg_.forwardDelayMaxMs : lo;
     untilMs_ = now + lo + clock_.random(hi - lo + 1);
+    afterPause_ = next;
     phase_ = Phase::Pause;
 }
 
@@ -315,6 +338,8 @@ void Leaf::transmit(uint32_t now) {
         return;
     }
     ++stats_.transmissions;
+    ackFor_ = seq_;
+    resultTx_ = false;
     notify(LeafEvent::PacketSent, seq_);
     // t_отв считается от конца передачи. send настоящего радио ждёт конца
     // передачи, и она может занять больше расчётного (проверка 5а: до 1 с
@@ -332,7 +357,7 @@ void Leaf::retryOrGiveUp(uint32_t now) {
         ++stats_.retries;
         notify(LeafEvent::Retry, static_cast<uint32_t>(attempts_) + 1);
         cadTries_ = 0;
-        pauseRandom(now);
+        pauseRandom(now, Phase::Cad);
         return;
     }
     ++stats_.noAck;
@@ -345,22 +370,267 @@ bool Leaf::checkAck(const uint8_t* buf, size_t len) {
     Header h;
     Ack a;
     if (!decodeAck(buf, len, h, a, nullptr, nullptr) || h.net != cfg_.netId ||
-        h.device != cfg_.deviceId || a.ackSeq != seq_) {
+        h.device != cfg_.deviceId || a.ackSeq != ackFor_) {
         ++stats_.foreignPackets;
         return false;
+    }
+    const bool more = (a.flags & ackflags::MoreCommands) != 0;
+    // Окно для следующей части: сосед передаёт её сразу за этой, а она
+    // может быть длиной в целый пакет.
+    const uint32_t moreWindow = cfg_.ackWaitMs + radio_.airTimeMs(kMaxPacket);
+    if (waitMore_) {
+        // Ещё одна часть ответа на тот же пакет: только команды (Н-06).
+        takeCommands(buf, len);
+        if (more) {
+            untilMs_ = clock_.nowMs() + moreWindow;
+        } else {
+            waitMore_ = false;
+            phase_ = Phase::Build;
+        }
+        return true;
+    }
+    if (resultTx_) {
+        // Подтверждение результата команды: он дошёл до соседа.
+        resultTx_ = false;
+        popResult();
+        takeCommands(buf, len);  // в нём могут быть и новые команды
+        if (more) {
+            waitMore_ = true;
+            untilMs_ = clock_.nowMs() + moreWindow;
+            notify(LeafEvent::MoreCommands, ackFor_);
+            phase_ = Phase::Listen;
+        } else {
+            phase_ = Phase::Build;
+        }
+        return true;
     }
     ++stats_.acked;
     if (a.unixTime != 0 && (a.flags & ackflags::TimeExact) != 0) applyTime(a.unixTime, len);
 
     if ((a.flags & ackflags::PathToGateway) == 0 && cfg_.keepWithoutGateway) {
         notify(LeafEvent::NoGateway, seq_);  // В-12: оставить замеры у себя
-        finish(SessionResult::KeptNoGateway);
-        return true;
+        endResult_ = SessionResult::KeptNoGateway;  // сеанс кончится после результатов команд
+    } else {
+        state_.dropOldest(packetSamples_);  // В-01
+        state_.addSent(static_cast<uint32_t>(packetSamples_));
+        stats_.measurementsSent += static_cast<uint32_t>(packetSamples_);
+        notify(LeafEvent::Acked, seq_);
     }
-    state_.dropOldest(packetSamples_);  // В-01
-    stats_.measurementsSent += static_cast<uint32_t>(packetSamples_);
-    notify(LeafEvent::Acked, seq_);
-    phase_ = Phase::Build;  // следующий пакет, если замеры остались (В-04)
+    takeCommands(buf, len);  // Н-02: команды из почтового ящика соседа
+    if (more) {  // Н-06: у соседа есть ещё команды - слушать ещё окно
+        waitMore_ = true;
+        untilMs_ = clock_.nowMs() + moreWindow;
+        notify(LeafEvent::MoreCommands, seq_);
+        phase_ = Phase::Listen;
+    } else {
+        phase_ = Phase::Build;  // результаты команд, затем следующий пакет (В-04)
+    }
+    return true;
+}
+
+// Команды из подтверждения (пакет уже проверен: наш и целый).
+void Leaf::takeCommands(const uint8_t* buf, size_t len) {
+    Header h;
+    Ack a;
+    decodeAck(buf, len, h, a,
+              [](const Command& c, void* ctx) { static_cast<Leaf*>(ctx)->runCommand(c); }, this);
+}
+
+// Одна команда: выполнить (или узнать повтор) и поставить результат в очередь.
+void Leaf::runCommand(const Command& c) {
+    if (!commandFor(c, cfg_.deviceId)) return;
+    for (size_t i = 0; i < resultCount_; ++i) {
+        if (results_[i].id == c.id) return;  // уже в этом сеансе (пришла в двух ответах)
+    }
+    CommandReply reply;
+    CommandStatus prev = CommandStatus::Done;
+    if (state_.commandDone(c.id, &prev)) {
+        // Н-05: уже выполнена, результат, видимо, потерялся - только повторить его.
+        reply.status = prev;
+        if (c.code == CommandCode::ReportState && prev == CommandStatus::Done) {
+            uint8_t b[kStateReportSize];
+            reply.set(b, encodeStateReport(stateReport(), b, sizeof b));
+        }
+        ++stats_.commandRepeats;
+        notify(LeafEvent::CommandRepeat, c.id);
+        queueResult(c.id, reply);
+        return;
+    }
+    const bool handled = cmdHandler_ != nullptr && cmdHandler_(c, reply, cmdCtx_);
+    if (!handled) {
+        reply = CommandReply();
+        executeDefault(c, reply);
+    }
+    state_.rememberCommand(c.id, reply.status);
+    ++stats_.commands;
+    notify(LeafEvent::CommandDone, c.id | (static_cast<uint32_t>(reply.status) << 16));
+    queueResult(c.id, reply);
+}
+
+void Leaf::executeDefault(const Command& c, CommandReply& reply) {
+    reply.status = CommandStatus::Done;
+    switch (c.code) {
+        case CommandCode::SetSamplePeriod: {
+            uint32_t sec = 0;
+            if (!commandPeriodSec(c, sec)) break;
+            state_.setMeasurePeriodMs(sec * 1000);  // Н-10: хранится в памяти во сне
+            // Со следующего сна: следующий замер - не позже чем через новый период.
+            const uint32_t now = nowSec();
+            const uint32_t next = state_.nextMeasureSec();
+            if (next != 0 && static_cast<int32_t>(next - (now + sec)) > 0) state_.setNextMeasureSec(now + sec);
+            return;
+        }
+        case CommandCode::SetSendPeriod: {
+            uint32_t sec = 0;
+            if (!commandPeriodSec(c, sec)) break;
+            state_.setSendPeriodMs(sec * 1000);  // следующая отправка - по новому периоду
+            return;
+        }
+        case CommandCode::SensorOnOff: {
+            uint16_t code = 0;
+            bool on = false;
+            if (!commandSensor(c, code, on)) break;
+            for (uint8_t i = 0; i < state_.sensorCount(); ++i) {
+                if (state_.sensorCode(i) == code) {
+                    state_.setSensorOn(i, on);
+                    return;
+                }
+            }
+            break;  // Н-07: такого датчика нет
+        }
+        case CommandCode::SampleNow:
+            if (c.valueLen != 0) break;
+            state_.setSampleNow(true);
+            return;
+        case CommandCode::ReportState: {
+            if (c.valueLen != 0) break;
+            uint8_t b[kStateReportSize];
+            reply.set(b, encodeStateReport(stateReport(), b, sizeof b));
+            return;
+        }
+        case CommandCode::Reboot:
+            if (c.valueLen != 0) break;
+            rebootRequested_ = true;
+            return;
+        default:
+            reply.status = CommandStatus::UnknownCode;  // Н-08, и свои коды без программы
+            return;
+    }
+    reply.status = CommandStatus::BadValue;  // Н-07
+}
+
+StateReport Leaf::stateReport() {
+    StateReport s;
+    s.role = Role::Leaf;
+    s.batteryMv = batteryMv_;
+    const uint32_t now = nowSec();
+    s.uptimeSec = now >= state_.startSec() ? now - state_.startSec() : 0;
+    s.resets = state_.resets();
+    s.sent = state_.sentTotal();
+    s.lost = state_.lostCount();
+    s.buffered = static_cast<uint16_t>(state_.count());
+    s.measurePeriodSec = measurePeriodMs() / 1000;
+    s.sendPeriodSec = sendPeriodMs() / 1000;
+    return s;
+}
+
+void Leaf::queueResult(uint16_t id, const CommandReply& reply) {
+    if (resultCount_ >= kMaxResults) return;  // не влезло - сервер повторит команду
+    PendingResult& r = results_[resultCount_++];
+    r.id = id;
+    r.status = reply.status;
+    r.len = static_cast<uint8_t>(reply.len);
+    for (size_t i = 0; i < reply.len; ++i) r.data[i] = reply.data[i];
+}
+
+void Leaf::clearResults() {
+    resultCount_ = 0;
+    resultAttempts_ = 0;
+    resultCadTries_ = 0;
+    resultBuilt_ = false;
+    resultTx_ = false;
+}
+
+void Leaf::popResult() {
+    for (size_t i = 1; i < resultCount_; ++i) results_[i - 1] = results_[i];
+    if (resultCount_ > 0) --resultCount_;
+    resultAttempts_ = 0;
+    resultCadTries_ = 0;
+    resultBuilt_ = false;
+}
+
+void Leaf::resultRetryOrDrop(uint32_t now) {
+    resultTx_ = false;
+    if (resultAttempts_ < cfg_.sendAttempts) {
+        notify(LeafEvent::Retry, static_cast<uint32_t>(resultAttempts_) + 1);
+        resultCadTries_ = 0;
+        pauseRandom(now, Phase::ResultCad);
+        return;
+    }
+    // Никто не подтвердил: забыть все результаты этого сеанса - сервер
+    // повторит команды, лист повторит результаты (Н-05).
+    clearResults();
+    phase_ = Phase::Build;
+}
+
+// Отправить самый первый результат: по всей сети, с отметкой «нужно
+// подтверждение»; дальше - ждать подтверждение, как после замеров.
+void Leaf::sendResult(uint32_t now) {
+    if (cfg_.leafCad && radio_.channelBusy() == radio_status::Busy) {
+        ++stats_.channelBusy;
+        notify(LeafEvent::ChannelBusy, static_cast<uint32_t>(resultCadTries_) + 1);
+        if (++resultCadTries_ >= cfg_.cadAttempts) {
+            // Не вышло - сервер повторит команду, лист повторит результат.
+            clearResults();
+            phase_ = Phase::Build;
+            return;
+        }
+        pauseRandom(now, Phase::ResultCad);
+        return;
+    }
+    if (!resultBuilt_ && !buildResult()) {
+        popResult();  // не собрался (не бывает) - пропустить
+        phase_ = Phase::Build;
+        return;
+    }
+    ++resultAttempts_;
+    const int rc = radio_.send(resultBuf_, resultLen_);
+    if (rc < 0) {
+        ++stats_.txErrors;
+        notify(LeafEvent::TxError, static_cast<uint32_t>(-rc));
+        resultRetryOrDrop(clock_.nowMs());
+        return;
+    }
+    ++stats_.results;
+    notify(LeafEvent::ResultSent, results_[0].id);
+    resultTx_ = true;
+    // Окно ответа - от конца передачи, как у замеров (transmit).
+    const uint32_t after = clock_.nowMs();
+    const uint32_t planned = now + radio_.airTimeMs(resultLen_);
+    untilMs_ = (due(after, planned) ? after : planned) + cfg_.ackWaitMs;
+    phase_ = Phase::Listen;
+}
+
+bool Leaf::buildResult() {
+    const PendingResult& p = results_[0];
+    Header h;
+    h.net = cfg_.netId;
+    h.type = PacketType::CommandResult;
+    h.role = Role::Leaf;
+    h.device = cfg_.deviceId;
+    h.seq = state_.takeSeq();
+    h.hops = cfg_.initialHops > kMaxHops ? kMaxHops : cfg_.initialHops;
+    h.flags = flags::NeedAck;
+    if (battery_ == BatteryState::Low) h.flags |= flags::LowBattery;
+    CommandResult r;
+    r.commandId = p.id;
+    r.status = p.status;
+    r.data = p.len > 0 ? p.data : nullptr;
+    r.dataLen = p.len;
+    resultLen_ = encodeCommandResult(h, r, resultBuf_, sizeof resultBuf_);
+    if (resultLen_ == 0) return false;
+    ackFor_ = h.seq;
+    resultBuilt_ = true;
     return true;
 }
 
@@ -398,6 +668,8 @@ void Leaf::applyTime(uint32_t unixSec, size_t ackLen) {
         m.time = t > 0 ? static_cast<uint32_t>(t) : 0;
     }
     if (!exact_ || jump) {  // расписание - на новые часы
+        const int64_t start = static_cast<int64_t>(state_.startSec()) + delta;
+        state_.setStartSec(start > 0 ? static_cast<uint32_t>(start) : 0);
         if (state_.lastSendSec() != 0) {
             const int64_t t = static_cast<int64_t>(state_.lastSendSec()) + delta;
             state_.setLastSendSec(t > 0 ? static_cast<uint32_t>(t) : 1);
@@ -431,6 +703,13 @@ SessionResult Leaf::loop() {
             return result_;
 
         case Phase::Build:
+            // Сначала результаты команд (лист отправляет их сразу), потом -
+            // конец сеанса, если он уже решён, или следующий пакет замеров.
+            if (resultCount_ > 0) {
+                phase_ = Phase::ResultCad;
+                return SessionResult::Running;
+            }
+            if (endResult_ != SessionResult::Running) return finish(endResult_);
             if (state_.count() == 0) return finish(SessionResult::Delivered);
             if (!buildPacket()) return finish(SessionResult::NothingToSend);
             phase_ = Phase::Cad;
@@ -438,7 +717,7 @@ SessionResult Leaf::loop() {
 
         case Phase::Pause:
             if (!due(now, untilMs_)) return SessionResult::Running;
-            phase_ = Phase::Cad;
+            phase_ = afterPause_;
             return SessionResult::Running;
 
         case Phase::Cad:
@@ -446,7 +725,7 @@ SessionResult Leaf::loop() {
                 ++stats_.channelBusy;
                 notify(LeafEvent::ChannelBusy, static_cast<uint32_t>(cadTries_) + 1);
                 if (++cadTries_ >= cfg_.cadAttempts) return finish(SessionResult::ChannelBusy);
-                pauseRandom(now);
+                pauseRandom(now, Phase::Cad);
                 return SessionResult::Running;
             }
             transmit(now);
@@ -461,9 +740,22 @@ SessionResult Leaf::loop() {
                 if (!radio_.receive(buf, len, rssi, snr)) break;
                 if (checkAck(buf, len)) return phase_ == Phase::Done ? result_ : SessionResult::Running;
             }
-            if (due(now, untilMs_)) retryOrGiveUp(now);
+            if (due(now, untilMs_)) {
+                if (waitMore_) {  // остальные команды придут в следующий раз
+                    waitMore_ = false;
+                    phase_ = Phase::Build;
+                } else if (resultTx_) {
+                    resultRetryOrDrop(now);
+                } else {
+                    retryOrGiveUp(now);
+                }
+            }
             return phase_ == Phase::Done ? result_ : SessionResult::Running;
         }
+
+        case Phase::ResultCad:
+            sendResult(now);
+            return SessionResult::Running;
     }
     return result_;
 }

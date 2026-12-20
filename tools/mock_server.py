@@ -168,6 +168,40 @@ def decode_header(b):
     }
 
 
+STATE_REPORT_SIZE = 28  # отчёт «прислать состояние» (commands.h)
+ROLE_TEXT = {0: "лист", 1: "сетевой узел", 2: "шлюз"}
+
+
+def decode_state_report(b):
+    """Отчёт о состоянии (ответ на команду 5, LoRaMesh/src/commands.h):
+    версия 1, роль 1, заряд мВ 2, работает с 4, перезагрузок 2,
+    отправлено 4, потеряно 4, ждёт 2, T_зам 4, T_отпр 4. None - не он."""
+    if len(b) != STATE_REPORT_SIZE or b[0] != 1 or b[1] > 2:
+        return None
+    return {
+        "role": b[1], "battery_mv": get16(b, 2), "uptime": get32(b, 4),
+        "resets": get16(b, 8), "sent": get32(b, 10), "lost": get32(b, 14),
+        "buffered": get16(b, 18), "measure_period": get32(b, 20), "send_period": get32(b, 24),
+    }
+
+
+def state_report_text(r):
+    """Отчёт о состоянии одной строкой по-русски."""
+    up = r["uptime"]
+    parts = [ROLE_TEXT[r["role"]],
+             f"заряд {r['battery_mv']} мВ" if r["battery_mv"] else "заряд неизвестен или от сети",
+             f"работает {up // 3600} ч {up // 60 % 60} мин {up % 60} с",
+             "перезагрузок неизвестно" if r["resets"] == 0xFFFF else f"перезагрузок {r['resets']}"]
+    if r["role"] == 0:
+        parts += [f"замеров доставлено {r['sent']}", f"потеряно {r['lost']}",
+                  f"в памяти {r['buffered']}",
+                  f"замер раз в {r['measure_period']} с", f"отправка раз в {r['send_period']} с"]
+    else:
+        parts += [f"пакетов передано {r['sent']}", f"потеряно {r['lost']}",
+                  f"в очереди {r['buffered']}"]
+    return ", ".join(parts)
+
+
 def encode_command(net, role, device, seq, hops, target, cmd_id, ttl_min, code, value=b"", flags=0):
     """Пакет команды, как encodeCommand в payloads.cpp."""
     if len(value) > 255:
@@ -442,13 +476,15 @@ class MockServer:
         h = r["header"]
         cmd = self.commands.get(r["id"])
         text = f"устройство {h['device']}: команда {r['id']} {STATUS_TEXT[r['status']]}"
-        if r["data"]:
-            text += f", данные: {r['data'].hex(' ')}"
+        report = decode_state_report(r["data"]) if r["data"] else None
+        reply = state_report_text(report) if report else (r["data"].hex(" ") if r["data"] else "")
+        if reply:
+            text += f", {'состояние' if report else 'данные'}: {reply}"
         if cmd is None:
             text += " (сервер такую не отправлял)"
         elif cmd["state"] in (WAITING, SENT):
-            if r["data"]:
-                cmd["reply"] = r["data"].hex(" ")
+            if reply:
+                cmd["reply"] = reply
             if r["status"] == STATUS_BUSY:
                 cmd["note"] = "устройство занято, повтор по расписанию"
             else:

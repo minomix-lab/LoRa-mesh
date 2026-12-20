@@ -6,9 +6,12 @@
 // новые пакеты за повторы старых.
 //
 // Что хранится: номер следующего пакета, буфер из N_буф замеров (самый
-// старый вытесняется, В-03), номера N_ком последних выполненных команд,
-// текущие T_зам и T_отпр, время последней отправки, следующего замера и
-// последней подводки часов, коды датчиков.
+// старый вытесняется, В-03), номера N_ком последних выполненных команд и
+// их статусы, текущие T_зам и T_отпр (их меняют команды, Н-10), время
+// последней отправки, следующего замера и последней подводки часов, коды
+// датчиков и какие из них выключены командой, просьба «опросить сейчас»
+// (Н-09), счётчики для отчёта о состоянии (перезагрузки, отправлено,
+// с какого времени работает).
 //
 // Идея из LoRaMesher (src/types/storage/rtc_state_store.cpp,
 // github.com/LoRaMesher/LoRaMesher, лицензия MIT): состояние в RTC-памяти
@@ -21,6 +24,7 @@
 #include <stdint.h>
 
 #include "config.h"
+#include "payloads.h"
 #include "platform.h"
 
 namespace loramesh {
@@ -38,7 +42,7 @@ struct LeafMeasurement {
 
 class LeafState {
 public:
-    static constexpr uint16_t kVersion = 3;                     // менять при смене устройства памяти
+    static constexpr uint16_t kVersion = 4;                     // менять при смене устройства памяти
     static constexpr size_t kBufferSize = Config::leafBufferSize;  // N_буф
     static constexpr size_t kSensors = Config::leafSensors;
     static constexpr size_t kCommands = Config::commandMemory;     // N_ком
@@ -93,11 +97,39 @@ public:
     uint32_t lostCount() const { return d_.lost; }
 
     // --- Выполненные команды ---
-    // Помнить номер выполненной команды (последние N_ком, по кругу).
-    void rememberCommand(uint16_t id);
-    // Выполнялась ли команда с этим номером (повтор не выполнять).
-    bool commandDone(uint16_t id) const;
+    // Помнить номер выполненной команды и её статус (последние N_ком, по
+    // кругу). Повтор того же номера меняет только статус.
+    void rememberCommand(uint16_t id, CommandStatus status = CommandStatus::Done);
+    // Выполнялась ли команда с этим номером (повтор не выполнять, Н-05);
+    // если да и status не nullptr - её статус.
+    bool commandDone(uint16_t id, CommandStatus* status = nullptr) const;
     size_t commandCount() const { return d_.commandCount; }
+
+    // --- Датчики, выключенные командой 3 ---
+    // Бит i = 1 - i-й датчик выключен: его значение уходит как «нет значения».
+    uint8_t sensorsOff() const { return d_.sensorsOff; }
+    bool sensorOn(uint8_t i) const { return i < kSensors && ((d_.sensorsOff >> i) & 1u) == 0; }
+    void setSensorOn(uint8_t i, bool on);
+
+    // --- «Опросить сейчас» (Н-09) ---
+    // Просьба сделать внеочередной замер при ближайшем пробуждении...
+    bool sampleNow() const { return (d_.requests & kSampleNow) != 0; }
+    void setSampleNow(bool v) { setRequest(kSampleNow, v); }
+    // ...и сразу его отправить.
+    bool sendNow() const { return (d_.requests & kSendNow) != 0; }
+    void setSendNow(bool v) { setRequest(kSendNow, v); }
+
+    // --- Для отчёта о состоянии (команда 5) ---
+    // Перезагрузок с тех пор, как память во сне последний раз начиналась
+    // с чистого листа (сброс программы, сторожевой таймер, команда 6).
+    uint16_t resets() const { return d_.resets; }
+    void countReset() { if (d_.resets != 0xFFFF) ++d_.resets; }
+    // Замеров доставлено (подтверждены соседом со связью с шлюзом).
+    uint32_t sentTotal() const { return d_.sentTotal; }
+    void addSent(uint32_t n) { d_.sentTotal = d_.sentTotal + n < d_.sentTotal ? UINT32_MAX : d_.sentTotal + n; }
+    // С какого времени (секунды, те же часы, что у замеров) лист работает.
+    uint32_t startSec() const { return d_.startSec; }
+    void setStartSec(uint32_t sec) { d_.startSec = sec; }
 
     // --- Периоды и время ---
     uint32_t measurePeriodMs() const { return d_.measurePeriodMs; }  // T_зам
@@ -118,6 +150,12 @@ public:
     void setLastSyncSec(uint32_t sec) { d_.lastSyncSec = sec; }
 
 private:
+    static constexpr uint8_t kSampleNow = 0x01;
+    static constexpr uint8_t kSendNow = 0x02;
+    void setRequest(uint8_t bit, bool v) {
+        d_.requests = static_cast<uint8_t>(v ? (d_.requests | bit) : (d_.requests & ~bit));
+    }
+
     // Всё, что пишется в память во сне, - одним куском без пропусков.
     struct Data {
         uint16_t version;
@@ -128,13 +166,18 @@ private:
         uint32_t nextMeasureSec;
         uint32_t lastSyncSec;
         uint32_t lost;
+        uint32_t sentTotal;
+        uint32_t startSec;
+        uint16_t resets;
         uint16_t head;   // где самый старый замер
         uint16_t count;  // сколько замеров в буфере
         uint16_t commands[kCommands];
+        uint8_t commandStatus[kCommands];
         uint8_t commandNext;   // куда писать следующий номер команды
         uint8_t commandCount;
         uint8_t sensorCount;
-        uint8_t reserved;
+        uint8_t sensorsOff;    // выключенные командой датчики (бит на датчик)
+        uint8_t requests;      // kSampleNow, kSendNow
         uint16_t sensorCode[kSensors];
         uint8_t sensorWidth[kSensors];
         LeafMeasurement buf[kBufferSize];

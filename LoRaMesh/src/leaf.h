@@ -35,6 +35,29 @@
 // расписание сдвигается (Т-06); микросхему часов сеть подводит, только
 // если разошлись больше Δt_доп (Т-04).
 //
+// Команды (D2, commands.h; заметка «О двунаправленной связи с
+// автономными узлами»): сосед кладёт в подтверждение команды из почтового
+// ящика листа. Лист выполняет каждую (Н-02), запоминает её номер и статус
+// в памяти во сне и сразу отправляет результат - отдельным пакетом с
+// отметкой «нужно подтверждение», как замеры: в это время соседи как раз
+// передают дальше пакет замеров, и результат легко теряется в наложении.
+// Нет подтверждения за N_попыт попыток - результат забывается: сервер
+// повторит команду, а лист, узнав номер, не выполнит её снова, а только
+// повторит результат (Н-05).
+// Отметка «есть ещё» в подтверждении - слушать ещё одно окно (Н-06).
+// Что делает каждая системная команда:
+//   1, 2 - новый T_зам или T_отпр, действует со следующего сна и хранится
+//          в памяти во сне (Н-10); неверное значение - статус 2 (Н-07);
+//   3    - датчик выключен: его значение уходит как «нет значения», скетч
+//          может его не опрашивать (sensorOn); датчика нет - статус 2;
+//   4    - внеочередной замер при ближайшем пробуждении и сразу отправка (Н-09);
+//   5    - отчёт о состоянии (commands.h): заряд, сколько работает,
+//          перезагрузки, отправлено и потеряно замеров, периоды;
+//   6    - перезагрузка после отправки результата (rebootRequested);
+//   другой код меньше 64 - статус 1 «не поддерживается» (Н-08); с 64 -
+//          команда разработчика: её получает программа (onCommand, Н-15),
+//          нет программы - статус 1.
+//
 // Файл без Arduino.h и без динамической памяти; время, радио и память -
 // только через platform.h. Проверяется на компьютере (tests/test_leaf.cpp).
 #pragma once
@@ -42,6 +65,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "commands.h"
 #include "config.h"
 #include "leaf_state.h"
 #include "packet.h"
@@ -94,6 +118,10 @@ enum class LeafEvent : uint8_t {
     TimeInvalid,      // часы показывают время раньше Y_мин - считаю неточным (Т-05, detail - секунды)
     TimeStale,        // давно не подводили, часы могли уйти больше Δt_доп - неточное (Т-07, detail - возможная ошибка, с)
     TimeJump,         // подвели больше чем на t_зад - время замеров пересчитано (Т-06, detail - на сколько, с)
+    CommandDone,      // команда выполнена (detail - номер команды + статус × 65536)
+    CommandRepeat,    // команда уже выполнялась - только повтор результата (Н-05, detail - номер)
+    ResultSent,       // результат команды отправлен (detail - номер команды)
+    MoreCommands,     // в ящике соседа есть ещё команды - слушаю ещё окно (Н-06)
 };
 
 class Leaf {
@@ -108,6 +136,9 @@ public:
         uint32_t txErrors = 0;          // ошибок радио
         uint32_t measurementsSent = 0;  // замеров отправлено и стёрто
         uint32_t foreignPackets = 0;    // услышано чужих пакетов за ожидание
+        uint32_t commands = 0;          // команд выполнено
+        uint32_t commandRepeats = 0;    // повторов уже выполненных команд (Н-05)
+        uint32_t results = 0;           // результатов отправлено
     };
 
     using Listener = void (*)(LeafEvent ev, uint32_t detail, void* ctx);
@@ -189,12 +220,37 @@ public:
     uint32_t shiftSec() const;
 
     void setListener(Listener fn, void* ctx = nullptr) { listener_ = fn; listenerCtx_ = ctx; }
+
+    // --- Команды ---
+    // Событие «пришла команда» (commands.h): программа может выполнить
+    // команду сама - например, свою команду с кодом от 64 (Н-15).
+    void onCommand(CommandHandler fn, void* ctx = nullptr) { cmdHandler_ = fn; cmdCtx_ = ctx; }
+    // Пришла команда 6: перезагрузиться, как только сеанс закончится
+    // (результат к этому времени уже отправлен).
+    bool rebootRequested() const { return rebootRequested_; }
+    // Включён ли i-й датчик (команда 3 могла его выключить): выключенный
+    // скетч может не опрашивать - его значение всё равно уйдёт как «нет
+    // значения».
+    bool sensorOn(uint8_t i) const { return state_.sensorOn(i); }
+    // Сколько результатов команд ждёт отправки в этом сеансе.
+    size_t pendingResults() const { return resultCount_; }
+    // Отчёт о состоянии листа сейчас (тот же, что уходит на команду 5).
+    StateReport stateReport();
     const Stats& stats() const { return stats_; }
     LeafState& state() { return state_; }
     const Config& config() const { return cfg_; }
 
 private:
-    enum class Phase : uint8_t { Idle, Build, Pause, Cad, Listen, Done };
+    enum class Phase : uint8_t { Idle, Build, Pause, Cad, Listen, ResultCad, Done };
+
+    // Результат команды, который ещё надо отправить.
+    struct PendingResult {
+        uint16_t id;
+        CommandStatus status;
+        uint8_t len;
+        uint8_t data[kMaxResultData];
+    };
+    static constexpr size_t kMaxResults = Config::mailboxSize;
 
     void notify(LeafEvent ev, uint32_t detail) {
         if (listener_ != nullptr) listener_(ev, detail, listenerCtx_);
@@ -202,8 +258,17 @@ private:
     bool buildPacket();
     void transmit(uint32_t now);
     void retryOrGiveUp(uint32_t now);
-    void pauseRandom(uint32_t now);
+    void pauseRandom(uint32_t now, Phase next);
     bool checkAck(const uint8_t* buf, size_t len);
+    void takeCommands(const uint8_t* buf, size_t len);
+    void runCommand(const Command& c);
+    void executeDefault(const Command& c, CommandReply& reply);
+    void queueResult(uint16_t id, const CommandReply& reply);
+    void sendResult(uint32_t now);
+    void resultRetryOrDrop(uint32_t now);
+    void popResult();
+    void clearResults();
+    bool buildResult();
     void applyTime(uint32_t unixSec, size_t ackLen);
     SessionResult finish(SessionResult r);
     uint32_t jitterSec(uint32_t period) const;
@@ -236,6 +301,23 @@ private:
     uint8_t attempts_ = 0;     // сколько раз передан
     uint8_t cadTries_ = 0;     // сколько раз подряд канал был занят
     uint32_t untilMs_ = 0;     // конец паузы или ожидания ответа
+    Phase afterPause_ = Phase::Cad;  // куда идти после паузы
+    bool waitMore_ = false;    // слушаем ещё окно: у соседа есть ещё команды (Н-06)
+    SessionResult endResult_ = SessionResult::Running;  // закончить сеанс этим после результатов
+
+    // Результаты команд этого сеанса.
+    PendingResult results_[kMaxResults] = {};
+    size_t resultCount_ = 0;
+    uint8_t resultCadTries_ = 0;
+    uint8_t resultAttempts_ = 0;     // сколько раз передан текущий результат
+    bool resultBuilt_ = false;       // пакет результата собран (повторы - те же байты)
+    bool resultTx_ = false;          // ждём подтверждение результата, а не замеров
+    uint8_t resultBuf_[kMaxPacket] = {};
+    size_t resultLen_ = 0;
+    uint16_t ackFor_ = 0;            // номер пакета, на который ждём подтверждение
+    bool rebootRequested_ = false;
+    CommandHandler cmdHandler_ = nullptr;
+    void* cmdCtx_ = nullptr;
 
     // Место для сборки пакета: значения одного датчика по замерам.
     int32_t values_[255] = {};

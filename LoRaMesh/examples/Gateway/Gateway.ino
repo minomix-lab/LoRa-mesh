@@ -211,6 +211,40 @@ void drawScreen() {
     screen.show();
 }
 
+// Команды и почтовые ящики (D2): что узел сделал с командой.
+void onNodeEvent(NodeEvent e, uint32_t d, void*) {
+    const unsigned lo = d & 0xFFFF, hi = d >> 16;
+    switch (e) {
+        case NodeEvent::CommandDone:
+            Serial.printf("команда %u мне: %s\n", lo, commandStatusName(static_cast<CommandStatus>(hi)));
+            break;
+        case NodeEvent::CommandRepeat:
+            Serial.printf("команда %u мне уже выполнялась - повторяю результат (Н-05)\n", lo);
+            break;
+        case NodeEvent::MailStored:
+            Serial.printf("команда %u для листа %u - в почтовый ящик\n", hi, lo);
+            break;
+        case NodeEvent::MailNotNeighbor:
+            Serial.printf("команда %u для %u: это не мой сосед-лист, в ящик не кладу (Н-12)\n", hi, lo);
+            break;
+        case NodeEvent::MailToLeaf:
+            Serial.printf("листу %u отдал в подтверждении команд: %u\n", lo, hi);
+            break;
+        case NodeEvent::MailDone:
+            Serial.printf("лист %u прислал результат команды %u - убрал её из ящика\n", lo, hi);
+            break;
+        case NodeEvent::NewLeaf:
+            Serial.printf("новый сосед-лист %u (Р-06)\n", lo);
+            break;
+        case NodeEvent::UserData:
+            Serial.printf("свои данные для меня, канал %u\n", lo);
+            break;
+        case NodeEvent::Reboot:
+            Serial.println("команда перезагрузиться: перезагружусь, как только уйдёт результат");
+            break;
+    }
+}
+
 void setup() {
     Serial.begin(115200);
     while (!Serial && millis() < 3000) {
@@ -239,6 +273,7 @@ void setup() {
     }
     mesh.onPacket(onPacket);
     mesh.onForwardEvent(onForward);
+    mesh.onEvent(onNodeEvent);
     gateway.setListener(onGateway);
     gateway.begin();
 
