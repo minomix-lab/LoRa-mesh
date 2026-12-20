@@ -375,6 +375,33 @@ void test_listener_events() {
     TEST_ASSERT_EQUAL(42, log.device);
 }
 
+// T1: перерыв в передачах дольше часа - окно доли эфира пустое; clear() забывает всё.
+void test_airtime_long_gap_and_clear() {
+    Airtime a(10);
+    a.record(0, 300000);
+    TEST_ASSERT_EQUAL_UINT32(300000, a.used(1000));
+    TEST_ASSERT_EQUAL_UINT32(0, a.used(2 * 3600000UL));  // перерыв два часа
+    a.record(2 * 3600000UL, 5000);
+    TEST_ASSERT_EQUAL_UINT32(5000, a.used(2 * 3600000UL + 10));
+    a.clear();
+    TEST_ASSERT_EQUAL_UINT32(0, a.used(2 * 3600000UL + 20));
+    TEST_ASSERT_TRUE(a.canSend(2 * 3600000UL + 20, 360000));
+}
+
+// T1: радио отказало при передаче своего пакета - ошибка сосчитана,
+// пакет выброшен без повтора (повторяет тот, кто ждёт подтверждения).
+void test_radio_send_error_counted() {
+    Bench b;
+    uint8_t p[kMaxPacket];
+    const size_t n = makeOwnData(p, 9, 1);
+    b.radio.failSends = 1;
+    TEST_ASSERT_TRUE(b.fwd->sendOwn(p, n, 0));
+    b.run(5000);
+    TEST_ASSERT_EQUAL(1, b.fwd->stats().txErrors);
+    TEST_ASSERT_EQUAL(0, b.fwd->queued());
+    TEST_ASSERT_EQUAL(0, b.listener.received);
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_airtime_budget);
@@ -395,5 +422,7 @@ int main() {
     RUN_TEST(test_queue_full);
     RUN_TEST(test_beacon_forwarded_once);
     RUN_TEST(test_listener_events);
+    RUN_TEST(test_airtime_long_gap_and_clear);
+    RUN_TEST(test_radio_send_error_counted);
     return UNITY_END();
 }

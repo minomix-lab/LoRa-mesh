@@ -1101,6 +1101,23 @@ void test_net_gateway_reboot_loses_mailbox() {
     TEST_ASSERT_EQUAL(2, net.server.restarts);  // отметка не повторялась
 }
 
+// T1: названия команд и ответов для печати - у каждого кода своё.
+void test_command_names() {
+    const char* names[] = {commandName(CommandCode::SetSamplePeriod), commandName(CommandCode::SetSendPeriod),
+                           commandName(CommandCode::SensorOnOff), commandName(CommandCode::SampleNow),
+                           commandName(CommandCode::ReportState), commandName(CommandCode::Reboot),
+                           commandName(CommandCode::FirstUser), commandName(7)};
+    for (size_t i = 0; i < 8; ++i)
+        for (size_t k = i + 1; k < 8; ++k) TEST_ASSERT_TRUE(strcmp(names[i], names[k]) != 0);
+    TEST_ASSERT_EQUAL_STRING("команда разработчика", commandName(500));
+    TEST_ASSERT_EQUAL_STRING("неизвестная команда", commandName(63));
+    TEST_ASSERT_EQUAL_STRING("выполнена", commandStatusName(CommandStatus::Done));
+    TEST_ASSERT_EQUAL_STRING("не поддерживается", commandStatusName(CommandStatus::UnknownCode));
+    TEST_ASSERT_EQUAL_STRING("неверное значение", commandStatusName(CommandStatus::BadValue));
+    TEST_ASSERT_EQUAL_STRING("занято, повторить позже", commandStatusName(CommandStatus::Busy));
+    TEST_ASSERT_EQUAL_STRING("?", commandStatusName(static_cast<CommandStatus>(9)));
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_read_uint_le);
@@ -1141,5 +1158,6 @@ int main() {
     RUN_TEST(test_net_command_to_gateway);
     RUN_TEST(test_net_broadcast);
     RUN_TEST(test_net_gateway_reboot_loses_mailbox);
+    RUN_TEST(test_command_names);
     return UNITY_END();
 }

@@ -25,12 +25,15 @@ rem Список файлов библиотеки собираем сами: н
 set "SRCS="
 for %%F in (..\LoRaMesh\src\*.cpp) do set SRCS=!SRCS! "%%F"
 if not exist build mkdir build
+rem Строгая сборка: предупреждение - уже ошибка; неопределённое поведение (переполнение числа
+rem со знаком, сдвиг дальше ширины, выход за массив известной длины) останавливает проверку.
+set STRICT=-Wall -Wextra -Werror -fsanitize=undefined -fsanitize-trap=undefined
 set FAILED=0
 for %%T in (test_*.cpp) do (
   echo.
   echo === %%~nT ===
   del build\%%~nT.exe 2>nul
-  %GPP% -std=gnu++17 -Wall -Wextra -I../LoRaMesh/src -I"%AJSON%" %%T !SRCS! -o build/%%~nT.exe || set FAILED=1
+  %GPP% -std=gnu++17 %STRICT% -I../LoRaMesh/src -I"%AJSON%" %%T !SRCS! -o build/%%~nT.exe || set FAILED=1
   if exist build\%%~nT.exe (build\%%~nT.exe || set FAILED=1) else set FAILED=1
 )
 echo.

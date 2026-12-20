@@ -664,6 +664,19 @@ void test_reset_mid_session_keeps_seq_and_samples() {
     TEST_ASSERT_TRUE(c.samples >= 61);  // второй пакет мог дойти и до сброса
 }
 
+// T1: радио отказало при передаче - лист считает ошибку и повторяет;
+// замеры доходят со второй попытки.
+void test_radio_send_error_retried() {
+    Bench b;
+    b.wake();
+    b.measure(2);
+    b.leafRadio.failSends = 1;
+    TEST_ASSERT_TRUE(b.session() == SessionResult::Delivered);
+    TEST_ASSERT_EQUAL(1, b.leaf->stats().txErrors);
+    TEST_ASSERT_EQUAL(0, b.leaf->state().count());
+    TEST_ASSERT_EQUAL(2, b.heard.samples);
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_no_value_encoding);
@@ -683,5 +696,6 @@ int main() {
     RUN_TEST(test_time_set_moves_schedule);
     RUN_TEST(test_sleep_cycle_like_example);
     RUN_TEST(test_reset_mid_session_keeps_seq_and_samples);
+    RUN_TEST(test_radio_send_error_retried);
     return UNITY_END();
 }
