@@ -137,6 +137,15 @@ class Uplink(unittest.TestCase):
         self.assertIn("RSSI -87", text)
         self.assertEqual(5, len(core.rows))
 
+    def test_developer_codes_of_stand(self):
+        # Коды разработчика 64 (влажность почвы) и 65 (свет) - для примеров стенда.
+        core, lines = quiet_server()
+        pkt = data_packet(3, 9, 1797789979, 30, [(64, [47]), (65, [255])], exact=True)
+        code, ans = core.uplink(uplink_body(pkt), T0)
+        self.assertEqual(1, ans["accepted"], ans)
+        self.assertIn("влажность почвы 47 %", lines[-1])
+        self.assertIn("свет нет значения", lines[-1])
+
     def test_duplicate_dropped_then_forgotten(self):
         core, lines = quiet_server(dedup=1800)
         core.uplink(uplink_body(EXAMPLE_48), T0)

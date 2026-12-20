@@ -19,6 +19,11 @@
 // Нет экрана - всё работает, просто без картинки.
 // Светодиод: короткая вспышка - принят пакет; две вспышки - шлюз сам
 // передал пакет в эфир (дальше, свой, команду с сервера, маяк).
+//
+// «Лист далеко» (для стола и стенда): шлюз не слышит пакеты, которые лист
+// передал сам, а только переданные дальше сетевым узлом. Так лист, узел и
+// шлюз могут лежать рядом, а путь всё равно «лист - узел - шлюз».
+// Включается настройкой LEAF_FAR или тумблером (FAR_SWITCH_PIN) на ходу.
 
 #include <LoRaMesh.h>
 #include <status_screen.h>
@@ -41,6 +46,11 @@ using namespace loramesh;
 // ---- Настройки этой платы ----
 const uint16_t DEVICE_ID = 2;     // номер шлюза (у каждой платы свой)
 const int8_t TX_POWER_DBM = -9;   // -9 - самая слабая (для проверки на столе); в сети - 14
+// Только для стола и стенда: true - «лист далеко» (см. выше). В сети - false.
+const bool LEAF_FAR = false;
+// Тумблер «лист далеко»: вывод - тумблер - GND. Замкнут - лист далеко,
+// разомкнут - рядом (если LEAF_FAR = false). -1 - вывод не трогать.
+const int8_t FAR_SWITCH_PIN = 41;  // ничего не подключено - тумблер «разомкнут»
 
 Config makeConfig() {
     Config c;
@@ -73,6 +83,8 @@ uint32_t lastScreenMs = 0;
 // Последний принятый пакет - для экрана.
 bool haveLast = false;
 uint16_t lastDevice = 0, lastSeq = 0;
+uint8_t lastRelays = 0;  // сколько узлов передали последний пакет дальше по пути
+bool leafFar = LEAF_FAR;
 int16_t lastRssi = 0;
 
 void onPacket(const ReceivedPacket& p, void*) {
@@ -99,6 +111,9 @@ void onPacket(const ReceivedPacket& p, void*) {
         haveLast = true;
         lastDevice = h.device;
         lastSeq = h.seq;
+        // Прыжки уменьшает каждый, кто передаёт дальше (у пакетов «только
+        // соседям» их 0 с самого начала - они всегда напрямую).
+        lastRelays = (h.hops != 0 && h.hops < cfg.initialHops) ? cfg.initialHops - h.hops : 0;
         lastRssi = p.rssi;
     }
     led.blink(1);  // экран здесь не трогаем: он обновится в loop()
@@ -201,8 +216,9 @@ void drawScreen() {
                 (unsigned long)g.downlinkAir);
     screen.line(4, "принято %lu дальше %lu", (unsigned long)mesh.stats().radioPackets,
                 (unsigned long)mesh.forwardStats().forwarded);
-    if (haveLast) screen.line(5, "%u:%u RSSI %d", lastDevice, lastSeq, lastRssi);
-    else screen.line(5, "пакетов ещё не было");
+    if (!haveLast) screen.line(5, "пакетов ещё не было");
+    else if (lastRelays == 0) screen.line(5, "от %u напрямую %d", lastDevice, lastRssi);
+    else screen.line(5, "от %u через %u уз. %d", lastDevice, lastRelays, lastRssi);
     if (gateway.hasTime()) {
         const uint32_t day = gateway.unixTime() % 86400;  // время UTC
         screen.line(6, "время %02lu:%02lu:%02lu UTC", (unsigned long)(day / 3600),
@@ -210,9 +226,29 @@ void drawScreen() {
     } else {
         screen.line(6, "время: ещё не знаю");
     }
-    screen.line(7, "работает %lu:%02lu:%02lu", (unsigned long)(up / 3600),
-                (unsigned long)(up / 60 % 60), (unsigned long)(up % 60));
+    if (leafFar) screen.line(7, "режим: лист далеко");
+    else screen.line(7, "работает %lu:%02lu:%02lu", (unsigned long)(up / 3600),
+                     (unsigned long)(up / 60 % 60), (unsigned long)(up % 60));
     screen.show();
+}
+
+// Фильтр «лист далеко»: пакет листа с полным счётчиком прыжков пришёл
+// прямо от листа - шлюз его «не слышит». Переданный узлом дальше - слышит.
+bool farFilter(const uint8_t* data, size_t len, int16_t, void*) {
+    if (!leafFar) return true;
+    Header h;
+    if (!decodeHeader(data, len, h)) return true;
+    return !(h.role == Role::Leaf && h.hops == cfg.initialHops);
+}
+
+void readFarSwitch() {
+    if (FAR_SWITCH_PIN < 0) return;
+    const bool far = LEAF_FAR || digitalRead(FAR_SWITCH_PIN) == LOW;
+    if (far != leafFar) {
+        leafFar = far;
+        Serial.printf("тумблер: лист %s\n", far ? "далеко - слышу его только через узел"
+                                                 : "рядом - слышу его напрямую");
+    }
 }
 
 // Команды и почтовые ящики (D2): что узел сделал с командой.
@@ -278,6 +314,14 @@ void setup() {
     mesh.onPacket(onPacket);
     mesh.onForwardEvent(onForward);
     mesh.onEvent(onNodeEvent);
+    mesh.setRxFilter(farFilter);
+    if (FAR_SWITCH_PIN >= 0) {
+        pinMode(FAR_SWITCH_PIN, INPUT_PULLUP);
+        leafFar = !(LEAF_FAR || digitalRead(FAR_SWITCH_PIN) == LOW);  // наоборот - чтобы напечатать
+        readFarSwitch();
+    } else if (leafFar) {
+        Serial.println("Режим «лист далеко»: пакеты прямо от листа не слышу, только через узел.");
+    }
     gateway.setListener(onGateway);
     gateway.begin();
 
@@ -315,6 +359,8 @@ void loop() {
         lastScreenMs = millis();
         drawScreen();
     }
+
+    readFarSwitch();
 
     const bool button = digitalRead(kPinsT3S3.button);
     if (lastButton == HIGH && button == LOW) {
