@@ -189,7 +189,7 @@ public:
     static constexpr size_t kStoredSize = sizeof(Data);
 
 private:
-    bool valid() const;
+    bool valid(const Config& cfg) const;
     static uint16_t crcOf(const Data& d);
 
     Data d_ = {};
