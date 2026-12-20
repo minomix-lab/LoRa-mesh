@@ -57,6 +57,12 @@
 
   <section>
     <h2>Замеры <span id="stats" class="hint"></span></h2>
+    <div class="export">
+      <button id="copy-all" type="button">Скопировать все замеры</button>
+      <a class="button" href="/export.csv" download>Скачать CSV</a>
+      <span id="export-msg" class="hint"></span>
+    </div>
+    <p class="hint">Таблица ниже - последние 300 замеров; кнопки берут все, что сервер принял с запуска (повторы, присланные листом заново, уже убраны).</p>
     <table>
       <thead><tr><th>Устройство</th><th>Пакет</th><th>Время замера</th><th>Значения</th><th>Заряд</th><th>RSSI</th><th>Канал</th></tr></thead>
       <tbody id="rows"></tbody>

@@ -1,7 +1,7 @@
 // Обмен шлюза с сервером: очередь пакетов на сервер, запись в base64
 // и JSON, повторы при сбоях, разбор пакетов с сервера.
 // Формат - заметка «Протокол обмена шлюза с сервером»:
-//   POST /uplink   {"gateway":1,"packets":[{"received_at":"2026-12-18T10:05:00Z",
+//   POST /uplink   {"gateway":1,"source":"lora","packets":[{"received_at":"2026-12-18T10:05:00Z",
 //                   "rssi":-87,"snr":7.5,"data":"<base64>"}]}
 //                  ответ 200 {"accepted":n,"duplicates":n,"bad":n}
 //   GET /downlink?gateway=1&sent=17,18&rejected=19

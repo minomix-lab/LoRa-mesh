@@ -7,6 +7,10 @@
                    «передал в эфир» / «пакет испорчен»;
 - веб-панель на http://localhost:8080/ (файлы в папке web) и JSON для неё
   под /api/...;
+- выгрузка всех замеров: GET /export.csv (файл для Excel) и GET /export.tsv
+  (текст для буфера обмена, кнопка «Скопировать все замеры» на панели);
+- отсев повторов замеров: лист, не получив подтверждения, шлёт те же замеры
+  в пакете с новым номером - такие замеры не сохраняются второй раз;
 - команды в консоли: cmd, list, cancel, help, quit;
 - запасной канал по USB (ключ --serial): шлюз без Wi-Fi шлёт те же
   запросы строками в порт, см. раздел «USB» ниже и tools/README.md.
@@ -42,6 +46,8 @@ MAX_BODY = 64 * 1024     # больше шлюз за раз не пришлёт
 MAX_PACKETS = 64         # пакетов в одном запросе /uplink
 MAX_ROWS = 300           # строк замеров в памяти для панели
 MAX_LOG = 200            # строк журнала для панели
+MAX_ARCHIVE = 100000     # замеров в памяти для выгрузки (/export.csv)
+SAME_SAMPLE_GAP = 2      # секунд: замер с теми же значениями ближе по времени - повтор
 
 # Канал, по которому пришёл запрос шлюза.
 WIFI, USB = "wifi", "usb"
@@ -293,6 +299,8 @@ class MockServer:
         self.lock = threading.RLock()
         self.seen = {}                # (устройство, номер пакета) -> когда принят
         self.rows = deque(maxlen=MAX_ROWS)
+        self.archive = deque(maxlen=MAX_ARCHIVE)  # все замеры для выгрузки
+        self.sample_times = {}        # (устройство, значения) -> времена замеров
         self.log = deque(maxlen=MAX_LOG)
         self.commands = {}            # номер команды -> описание
         self.next_id = first_id if first_id is not None else random.randint(1, 60000)
@@ -300,7 +308,7 @@ class MockServer:
         self.last_poll = None
         self.last_uplink = None
         self.channel = None           # канал последнего обращения шлюза (WIFI или USB)
-        self.stats = {"packets": 0, "duplicates": 0, "bad": 0}
+        self.stats = {"packets": 0, "duplicates": 0, "bad": 0, "sample_duplicates": 0}
 
     def say(self, text, now):
         self.log.append({"time": stamp(now), "text": text})
@@ -374,11 +382,21 @@ class MockServer:
         # Нет точного времени - в пакете «сколько секунд назад» (протокол, п. 4).
         first = d["first_time"] if exact else received - d["first_time"]
         parts = []
+        repeats = 0
         for i in range(d["samples"]):
             t = first + i * d["period"]
+            # Сырые значения вместе с кодами: «нет значения» (0xFF...) тоже
+            # входит, поэтому замеры совпадают, только если совпало всё.
+            raw_key = tuple((code, raws[i]) for code, raws in d["sensors"])
+            if self.is_repeat(h["device"], raw_key, t):
+                repeats += 1
+                continue
             values = []
+            numbers = []
             for code, raws in d["sensors"]:
-                values.append(sensor_value(code, raws[i])[1])
+                number, text = sensor_value(code, raws[i])
+                values.append(text)
+                numbers.append((code, number))
             parts.append(", ".join(values) + f" ({clock(t)})")
             self.rows.append({
                 "device": h["device"], "seq": h["seq"], "time": stamp(t),
@@ -386,13 +404,39 @@ class MockServer:
                 "battery": battery_text(d["battery"]),
                 "source": CHANNEL_TEXT[channel],
             })
+            self.archive.append({
+                "device": h["device"], "seq": h["seq"], "t": t, "exact": exact,
+                "values": numbers, "battery": d["battery"], "rssi": rssi, "snr": snr,
+                "channel": channel, "received": received,
+            })
+        self.stats["sample_duplicates"] += repeats
         signal = f", RSSI {rssi}" if rssi is not None else ""
         note = "" if exact else ", время примерное"
         note += ", через USB" if channel == USB else ""
         low = ", батарея садится" if h["flags"] & FLAG_LOW_BATTERY else ""
         head = (f"устройство {h['device']}, пакет {h['seq']} "
                 f"({battery_text(d['battery'])}{low}{signal}{note}): ")
-        self.say(head + ("; ".join(parts) if parts else "без замеров"), now)
+        if parts:
+            body = "; ".join(parts)
+        else:
+            body = "новых замеров нет" if repeats else "без замеров"
+        tail = f" (повторов замеров: {repeats})" if repeats else ""
+        self.say(head + body + tail, now)
+
+    def is_repeat(self, device, raw_key, t):
+        """Тот же замер уже сохранён? Лист, не дождавшись подтверждения, шлёт
+        прежние замеры заново в пакете с новым номером; время у замеров без
+        точных часов в копиях расходится на секунду-другую. Повтор - то же
+        устройство, те же значения всех датчиков и время в пределах
+        SAME_SAMPLE_GAP секунд. Новый замер запоминается."""
+        key = (device, raw_key)
+        times = self.sample_times.setdefault(key, [])
+        if any(abs(t - old) <= SAME_SAMPLE_GAP for old in times):
+            return True
+        times.append(t)
+        if len(self.sample_times) > 2 * MAX_ARCHIVE:
+            self.sample_times = {key: times}  # память не растёт без конца
+        return False
 
     def show_result(self, r, now):
         h = r["header"]
@@ -537,7 +581,7 @@ class MockServer:
                 "measurements": list(reversed(self.rows)),
                 "commands": commands,
                 "log": list(reversed(self.log)),
-                "stats": dict(self.stats),
+                "stats": dict(self.stats, stored=len(self.archive)),
                 "sensors": {str(k): v[0] for k, v in SENSORS.items()},
             }
 
@@ -551,6 +595,70 @@ class MockServer:
                 lines.append(f"  {cmd['id']}: устройство {cmd['device']}, {cmd['text']} - "
                              f"{STATE_TEXT[cmd['state']]}, выдано шлюзу {cmd['tries']} раз{extra}")
             return "\n".join(lines)
+
+    # ---------- выгрузка замеров (/export.csv, /export.tsv)
+
+    def export_table(self):
+        """Все сохранённые замеры таблицей: (заголовок, строки), ячейки - текст.
+        Каждый датчик - свой столбец (только встречавшиеся), «нет значения» -
+        пустая ячейка. Дробные числа - с запятой (русский Excel)."""
+        with self.lock:
+            items = list(self.archive)
+        codes = sorted({code for it in items for code, _ in it["values"]})
+        header = ["Устройство", "Пакет", "Время замера", "Время примерное"]
+        header += [f"{SENSORS[c][0]}, {SENSORS[c][5]}" for c in codes]
+        header += ["Заряд, %", "RSSI", "SNR", "Канал", "Время приёма"]
+        rows = []
+        for it in items:
+            values = dict(it["values"])
+            row = [str(it["device"]), str(it["seq"]), iso_local(it["t"]),
+                   "" if it["exact"] else "да"]
+            for c in codes:
+                v = values.get(c)
+                row.append("" if v is None else f"{v:.{SENSORS[c][4]}f}".replace(".", ","))
+            row += [battery_cell(it["battery"]), number_cell(it["rssi"]), number_cell(it["snr"]),
+                    CHANNEL_TEXT[it["channel"]], iso_local(it["received"])]
+            rows.append(row)
+        return header, rows
+
+
+def iso_local(t):
+    """Время по часам компьютера: 2026-12-18 13:00:00 (Excel понимает как дату)."""
+    return datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def battery_cell(level):
+    if level == 0:
+        return "от сети"
+    if level == 255:
+        return ""
+    return str(round(level * 100 / 254))
+
+
+def number_cell(v):
+    """RSSI и SNR от шлюза: число -> текст с запятой, иначе пусто."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return ""
+    return str(v).replace(".", ",")
+
+
+def table_csv(header, rows):
+    """CSV для Excel: UTF-8 с BOM (иначе русские буквы ломаются), разделитель
+    «;» (в русском Excel запятая - десятичный знак), перевод строки \\r\\n."""
+    def esc(cell):
+        if any(ch in cell for ch in ';"\r\n'):
+            return '"' + cell.replace('"', '""') + '"'
+        return cell
+    lines = [";".join(esc(c) for c in row) for row in [header] + rows]
+    return ("\ufeff" + "\r\n".join(lines) + "\r\n").encode("utf-8")
+
+
+def table_tsv(header, rows):
+    """Текст через табуляцию - вставляется в Excel и таблицы Obsidian."""
+    def clean(cell):
+        return cell.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+    lines = ["\t".join(clean(c) for c in row) for row in [header] + rows]
+    return ("\r\n".join(lines) + "\r\n").encode("utf-8")
 
 
 # ---------------------------------------------------------------- HTTP
@@ -663,20 +771,31 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply_json(*process_downlink_get(self.core, self.path, now))
         if url.path == "/api/state":
             return self.reply_json(200, self.core.state(now))
+        if url.path in ("/export.csv", "/export.tsv"):
+            header, rows = self.core.export_table()
+            if url.path == "/export.csv":
+                name = datetime.fromtimestamp(now).strftime("zamery_%Y-%m-%d_%H-%M-%S.csv")
+                return self.reply_bytes(table_csv(header, rows), "text/csv; charset=utf-8",
+                                        f'attachment; filename="{name}"')
+            return self.reply_bytes(table_tsv(header, rows), "text/plain; charset=utf-8")
         if url.path in WEB_FILES:
             name, ctype = WEB_FILES[url.path]
             try:
                 body = (WEB_DIR / name).read_bytes()
             except OSError:
                 return self.reply_json(500, {"error": f"нет файла web/{name}"})
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
-            return None
+            return self.reply_bytes(body, ctype)
         return self.reply_json(404, {"error": "неизвестный адрес"})
+
+    def reply_bytes(self, body, ctype, disposition=None):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if disposition:
+            self.send_header("Content-Disposition", disposition)
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         url = urlsplit(self.path)

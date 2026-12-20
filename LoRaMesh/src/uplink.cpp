@@ -215,7 +215,9 @@ size_t Uplink::buildJson(uint16_t gatewayId, uint32_t nowMs, char* out, size_t c
     Writer w(out, cap);
     w.str("{\"gateway\":");
     w.num(gatewayId);
-    w.str(",\"packets\":[");
+    // Пометка «пакеты пришли из сети LoRa» (заметка «Шлюз сети»): у сервера
+    // могут быть и другие источники данных.
+    w.str(",\"source\":\"lora\",\"packets\":[");
     const size_t n = count_ < kBatch ? count_ : kBatch;
     for (size_t i = 0; i < n; ++i) {
         const Item& it = at(i);
