@@ -423,6 +423,36 @@ void test_leaf_low_battery_silent() {
     TEST_ASSERT_EQUAL(2, net.leaf->state().count());
 }
 
+// Проверка кода (21.12): маяк слышали один раз, шлюз пропал. Через 12 ч
+// пути к шлюзу нет - и он не «оживает», когда часы платы (millis)
+// переходят через 2^32 мс (49,7 суток): иначе лист стёр бы замеры (В-12).
+void test_gateway_path_after_millis_wrap() {
+    FakeTime t;
+    FakeMedium medium{t};
+    FakeClock clock{t, 3};
+    FakeRadio radio{medium, 0};
+    Config cfg;
+    cfg.deviceId = 1;
+    Node n(cfg, clock, radio);
+    n.begin();
+    Beacon bc;
+    bc.net = cfg.netId;
+    bc.hops = 3;
+    bc.unixTime = 1800000000UL;
+    uint8_t b[kBeaconSize];
+    encodeBeacon(bc, b, sizeof b);
+    radio.deliver(b, sizeof b, -60);
+    n.loop();
+    TEST_ASSERT_TRUE(n.hasGatewayPath());
+    t.ms += cfg.beaconPeriodMs;
+    n.loop();
+    TEST_ASSERT_FALSE(n.hasGatewayPath());
+    t.ms += 0xFFFFFFFFu - cfg.beaconPeriodMs + 1;  // всего ровно 2^32 мс после маяка
+    TEST_ASSERT_FALSE(n.hasGatewayPath());
+    n.loop();
+    TEST_ASSERT_FALSE(n.hasGatewayPath());
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_chain_each_node_sends_once);
@@ -436,5 +466,6 @@ int main() {
     RUN_TEST(test_leaf_two_neighbours_one_answers);
     RUN_TEST(test_leaf_no_gateway_keeps);
     RUN_TEST(test_leaf_low_battery_silent);
+    RUN_TEST(test_gateway_path_after_millis_wrap);
     return UNITY_END();
 }

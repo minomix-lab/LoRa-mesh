@@ -94,6 +94,14 @@ RxResult Forwarder::onReceive(const uint8_t* buf, size_t len, int16_t rssi, Head
         beaconKey(b, device, seq);
     }
     const uint32_t now = clock_.nowMs();
+    // Очередь полна - новый пакет не запоминать как услышанный: иначе повтор
+    // листа счёлся бы копией и не ушёл дальше, а лист получил бы
+    // подтверждение и стёр замеры (проверка кода, 21.12).
+    if (h.hops > 1 && freeSlot() < 0 && !dedup_.seen(device, seq, h.type, now)) {
+        ++stats_.queueFull;
+        notify(ForwardEvent::QueueFull, h);
+        return RxResult::QueueFull;
+    }
     const DedupTable::Result r = dedup_.mark(device, seq, h.type, now);
 
     if (!r.isNew) {
@@ -115,13 +123,7 @@ RxResult Forwarder::onReceive(const uint8_t* buf, size_t len, int16_t rssi, Head
         ++stats_.lastHop;
         return RxResult::LastHop;
     }
-    const int slot = freeSlot();
-    if (slot < 0) {
-        ++stats_.queueFull;
-        notify(ForwardEvent::QueueFull, h);
-        return RxResult::QueueFull;
-    }
-    Entry& e = queue_[slot];
+    Entry& e = queue_[freeSlot()];  // место есть: проверено выше
     memcpy(e.data, buf, len);
     e.len = static_cast<uint8_t>(len);
     setHops(e.data, len, static_cast<uint8_t>(h.hops - 1));

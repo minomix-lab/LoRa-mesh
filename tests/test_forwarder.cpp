@@ -327,6 +327,13 @@ void test_queue_full() {
     const size_t n = makePacket(p, 5, 100, 4);
     TEST_ASSERT_TRUE(b.fwd->onReceive(p, n, -60) == RxResult::QueueFull);
     TEST_ASSERT_EQUAL(1, b.fwd->stats().queueFull);
+    // Проверка кода (21.12): непоставленный пакет не запомнен как услышанный -
+    // когда очередь освободилась, его повтор (лист не получил ответа) - новый
+    // и уходит дальше, а не отбрасывается как копия.
+    b.run(20000);
+    TEST_ASSERT_EQUAL(0, b.fwd->queued());
+    TEST_ASSERT_TRUE(b.fwd->onReceive(p, n, -60) == RxResult::Queued);
+    TEST_ASSERT_TRUE(b.fwd->onReceive(p, n, -60) == RxResult::Duplicate);
 }
 
 // Маяк передаётся дальше один раз, узнаётся по времени внутри.
