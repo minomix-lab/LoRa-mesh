@@ -415,6 +415,29 @@ void test_time_request_not_forwarded() {
     TEST_ASSERT_EQUAL(0, b.node[1]->forwardStats().forwarded);
 }
 
+// T1: время без правил (set), забыть время (clear); у часов без времени
+// первое же время из сети принимается сразу; микросхема часов (Rtc)
+// уступает сети, только если разошлась больше Δt_доп (Т-04).
+void test_set_clear_and_rtc_tolerance() {
+    FakeTime t;
+    FakeClock clock(t);
+    Config cfg;
+    Timekeeper tk(cfg, clock, 50);
+    TEST_ASSERT_TRUE(tk.set(1800000000UL, TimeQuality::Rtc));
+    TEST_ASSERT_EQUAL_UINT32(1800000000UL, tk.nowSec());
+    // Сеть в пределах Δt_доп - хуже часов, не принимается.
+    TEST_ASSERT_TRUE(tk.offer(1800000000UL + cfg.timeToleranceSec - 1, TimeQuality::Network) ==
+                     Timekeeper::Offer::Worse);
+    // Дальше Δt_доп - часы сбились, верим сети.
+    TEST_ASSERT_TRUE(tk.offer(1800000000UL + cfg.timeToleranceSec + 10, TimeQuality::Network) ==
+                     Timekeeper::Offer::Accepted);
+    tk.clear();
+    TEST_ASSERT_FALSE(tk.exact());
+    TEST_ASSERT_EQUAL_UINT32(0, tk.nowSec());
+    TEST_ASSERT_TRUE(tk.offer(1800000500UL, TimeQuality::Network) == Timekeeper::Offer::Accepted);
+    TEST_ASSERT_TRUE(tk.exact());
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_year_start_and_drift);
@@ -430,5 +453,6 @@ int main() {
     RUN_TEST(test_T08_time_request_on_start);
     RUN_TEST(test_T08_nobody_knows);
     RUN_TEST(test_time_request_not_forwarded);
+    RUN_TEST(test_set_clear_and_rtc_tolerance);
     return UNITY_END();
 }
