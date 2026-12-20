@@ -90,9 +90,53 @@ uint32_t Leaf::sendPeriodMs() const {
 
 uint32_t Leaf::nowSec() { return timeSec_ + (clock_.nowMs() - baseMs_) / 1000; }
 
+bool Leaf::measureDue() {
+    const uint32_t next = state_.nextMeasureSec();
+    if (next == 0) return true;
+    const uint32_t now = nowSec();
+    if (now + 1 >= next) return true;
+    // Часы ушли назад (например, после перезагрузки без точного времени):
+    // ждать больше периода нельзя.
+    const uint32_t period = measurePeriodMs() / 1000;
+    return next - now > period + 1;
+}
+
+uint32_t Leaf::nextWakeSec() {
+    const uint32_t now = nowSec();
+    uint32_t t = state_.nextMeasureSec();
+    if (t == 0 || measureDue()) t = now;
+    if (state_.count() > 0) {
+        const uint32_t s = nextSendSec();
+        if (static_cast<int32_t>(s - t) < 0) t = s;
+    }
+    if (static_cast<int32_t>(t - now) <= 0) t = now + 1;
+    return t;
+}
+
+uint32_t Leaf::sleepMs() {
+    const uint32_t now = nowSec();
+    const uint32_t wake = nextWakeSec();
+    // Доля текущей секунды, которая уже прошла по часам листа.
+    const uint32_t frac = (clock_.nowMs() - baseMs_) % 1000;
+    const uint32_t ms = (wake - now) * 1000 - frac;
+    return ms < 1000 ? 1000 : ms;
+}
+
 bool Leaf::addMeasurement(const int32_t* values, uint16_t present) {
+    const uint32_t now = nowSec();
+    uint32_t period = measurePeriodMs() / 1000;
+    if (period == 0) period = 1;
+    const uint32_t prev = state_.nextMeasureSec();
+    // Ровная сетка: замер вовремя (или чуть раньше) - следующий через
+    // период от назначенного, иначе - через период от сейчас.
+    const int32_t late = static_cast<int32_t>(now - prev);
+    const bool onGrid = prev != 0 && late >= -1 && late < static_cast<int32_t>(period);
+    uint32_t next = onGrid ? prev + period : now + period;
+    if (next == 0) next = 1;  // 0 значит «ещё не мерил»
+    state_.setNextMeasureSec(next);
+
     LeafMeasurement m;
-    m.time = nowSec();
+    m.time = now;
     m.flags = exact_ ? LeafMeasurement::TimeExact : 0;
     const uint8_t n = state_.sensorCount();
     for (uint8_t i = 0; i < n; ++i) m.value[i] = values != nullptr ? values[i] : 0;
@@ -321,6 +365,10 @@ void Leaf::applyTime(uint32_t unixSec) {
         if (state_.lastSendSec() != 0) {
             const int64_t t = static_cast<int64_t>(state_.lastSendSec()) + delta;
             state_.setLastSendSec(t > 0 ? static_cast<uint32_t>(t) : 1);
+        }
+        if (state_.nextMeasureSec() != 0) {  // расписание замеров - на новые часы
+            const int64_t t = static_cast<int64_t>(state_.nextMeasureSec()) + delta;
+            state_.setNextMeasureSec(t > 0 ? static_cast<uint32_t>(t) : 1);
         }
     }
     timeSec_ = unixSec;

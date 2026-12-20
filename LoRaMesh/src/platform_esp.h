@@ -6,6 +6,7 @@
 
 #include <Arduino.h>
 
+#include "leaf.h"
 #include "leaf_state.h"
 #include "platform.h"
 
@@ -31,6 +32,33 @@ public:
     bool load(void* data, size_t size) override;
     void save(const void* data, size_t size) override;
 };
+
+// --- Сон, причина запуска, часы, идущие во сне ---
+
+// Почему плата запустилась: после глубокого сна, включения, просадки
+// напряжения (П-06) или по другой причине.
+ResetReason espResetReason();
+
+// Часы платы в секундах. На ESP32 они идут и во время глубокого сна
+// (системное время ESP-IDF), но обнуляются при выключении питания.
+// exact - время точное (его ставили через espSetUnixTime после включения).
+uint32_t espUnixTime(bool& exact);
+// Поставить точное время (UNIX, секунды).
+void espSetUnixTime(uint32_t unixSec);
+
+// Уснуть глубоким сном на ms миллисекунд; плата проснётся с начала
+// программы (setup). holdPin - вывод, который держать во сне как есть
+// (выбор радиочипа, чтобы радио не проснулось от помехи), -1 - никакой.
+// Не возвращается.
+[[noreturn]] void espDeepSleep(uint32_t ms, int8_t holdPin);
+// Отпустить вывод, удержанный во сне (звать после пробуждения до работы с радио).
+void espReleaseHold(int8_t pin);
+
+// Предупреждение «не уснул вовремя» (П-05): через ms миллисекунд после
+// вызова напечатать предупреждение, если до этого не позвали
+// espCancelSleepWarning. ms = 0 - не следить.
+void espStartSleepWarning(uint32_t ms);
+void espCancelSleepWarning();
 
 // Память листа (leaf_state.h) обязана помещаться в память во сне.
 static_assert(LeafState::kStoredSize <= RtcStorage::kCapacity,
