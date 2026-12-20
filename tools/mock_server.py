@@ -44,6 +44,7 @@ WEB_FILES = {
 }
 MAX_BODY = 64 * 1024     # больше шлюз за раз не пришлёт
 MAX_PACKETS = 64         # пакетов в одном запросе /uplink
+MAX_DOWNLINK = 4         # команд в одном ответе /downlink: больше шлюз не берёт (Config::downlinkMaxPackets)
 MAX_ROWS = 300           # строк замеров в памяти для панели
 MAX_LOG = 200            # строк журнала для панели
 MAX_ARCHIVE = 100000     # замеров в памяти для выгрузки (/export.csv)
@@ -302,7 +303,9 @@ def parse_time(text, fallback):
         return fallback
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
+    t = dt.timestamp()
+    # Шлюз шлёт UNIX-время в 32 битах; год 1 или 9999 ронял печать времени.
+    return t if 0 <= t < 2**32 else fallback
 
 
 def clock(t):
@@ -355,7 +358,8 @@ class MockServer:
         self.stats = {"packets": 0, "duplicates": 0, "bad": 0, "sample_duplicates": 0}
 
     def say(self, text, now):
-        self.log.append({"time": stamp(now), "text": text})
+        with self.lock:  # журнал читает панель из другого потока
+            self.log.append({"time": stamp(now), "text": text})
         self.out(text)
 
     # ---------- приём пакетов
@@ -586,7 +590,7 @@ class MockServer:
                             if again else ""), now)
                 for c in again:
                     c["handed"] = None
-                    c["after_restart"] = True
+                    c["after_restart"] = gateway
             for cmd_id, status in reports:
                 cmd = self.commands.get(cmd_id)
                 if cmd is None or cmd["state"] not in (WAITING, SENT):
@@ -601,6 +605,8 @@ class MockServer:
                     self.say(f"шлюз отклонил команду {cmd_id}: пакет испорчен", now)
             packets = []
             for cmd in self.commands.values():
+                if len(packets) >= MAX_DOWNLINK:
+                    break  # остальные - в следующем опросе, а не через t_хран
                 if cmd["state"] not in (WAITING, SENT):
                     continue
                 if cmd["handed"] is not None and now - cmd["handed"] < self.retry:
@@ -608,7 +614,7 @@ class MockServer:
                 if self.hold_for_restart(cmd, gateway, now):
                     continue
                 packets.append({"id": cmd["id"], "data": base64.b64encode(self.build(cmd)).decode()})
-                if cmd.pop("after_restart", False):
+                if cmd.pop("after_restart", None) is not None:
                     self.say(f"шлюз {gateway} перезапустился - повторяю команду {cmd['id']} "
                              f"(попытка {cmd['tries'] + 1})", now)
                     cmd["state"] = WAITING
@@ -623,6 +629,8 @@ class MockServer:
     def hold_for_restart(self, cmd, gateway, now):
         """Придержать команду листу: шлюз недавно (меньше t_хран назад)
         перезапустился и ещё не приносил пакетов этого листа."""
+        if cmd.get("after_restart", gateway) != gateway:
+            return True  # пропала в ящике того шлюза - и выдаётся снова только ему
         since = self.restarts.get(gateway)
         device = cmd["device"]
         return (since is not None and now - since < self.retry and device in self.leaves
@@ -978,7 +986,11 @@ def pump_serial(core, port, stop, now=time.time):
                 buf = b""
             continue
         text, buf = buf.decode("utf-8", errors="replace"), b""
-        reply = handle_serial_line(core, text, now())
+        try:
+            reply = handle_serial_line(core, text, now())
+        except Exception as e:  # одна плохая строка не должна останавливать канал USB
+            core.say(f"USB: строка не обработана ({type(e).__name__}: {e})", now())
+            reply = "@ERR internal"
         if reply is not None:
             port.write((reply + "\n").encode("utf-8"))
             port.flush()
@@ -1140,6 +1152,16 @@ def lan_addresses():
     return sorted(a for a in addrs if not a.startswith(("127.", "169.254.", "0.")))
 
 
+def int_in(lo, hi):
+    """Тип для argparse: целое от lo до hi (иначе понятная ошибка при запуске)."""
+    def parse(text):
+        v = int(text)
+        if not lo <= v <= hi:
+            raise argparse.ArgumentTypeError(f"нужно число от {lo} до {hi}")
+        return v
+    return parse
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -1149,12 +1171,12 @@ def main():
     ap = argparse.ArgumentParser(description="Заглушка сервера сети LoRaMesh")
     ap.add_argument("--port", type=int, default=8080, help="порт (8080)")
     ap.add_argument("--host", default="0.0.0.0", help="адрес (0.0.0.0 - все сети компьютера)")
-    ap.add_argument("--retry", type=int, default=1800, help="повтор команды без результата, секунды (t_хран, 1800)")
-    ap.add_argument("--dedup", type=int, default=1800, help="сколько помнить пакеты для отсева повторов, секунды (1800)")
-    ap.add_argument("--poll", type=int, default=30, help="период опроса шлюза, секунды (T_опр, 30)")
-    ap.add_argument("--net", type=int, default=1, help="номер сети в командах (netId, 1)")
-    ap.add_argument("--hops", type=int, default=4, help="прыжков у команды (H_нач, 4)")
-    ap.add_argument("--first-id", type=int, default=None, help="номер первой команды (по умолчанию случайный)")
+    ap.add_argument("--retry", type=int_in(1, 10**7), default=1800, help="повтор команды без результата, секунды (t_хран, 1800)")
+    ap.add_argument("--dedup", type=int_in(1, 10**7), default=1800, help="сколько помнить пакеты для отсева повторов, секунды (1800)")
+    ap.add_argument("--poll", type=int_in(1, 10**7), default=30, help="период опроса шлюза, секунды (T_опр, 30)")
+    ap.add_argument("--net", type=int_in(0, 255), default=1, help="номер сети в командах (netId, 1)")
+    ap.add_argument("--hops", type=int_in(0, 15), default=4, help="прыжков у команды (H_нач, 4)")
+    ap.add_argument("--first-id", type=int_in(1, 65535), default=None, help="номер первой команды (по умолчанию случайный)")
     ap.add_argument("--serial", metavar="PORT", default=None,
                     help="запасной канал шлюза по USB: порт (COM5) или auto - найти плату ESP32-S3")
     args = ap.parse_args()

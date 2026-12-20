@@ -81,7 +81,12 @@ void Gateway::setUnixTime(uint32_t unixSec) {
 
 uint32_t Gateway::unixTime() {
     if (!timeSet_) return 0;
-    return unixBase_ + (clock_.nowMs() - baseMs_) / 1000;
+    // Сдвигать точку отсчёта: иначе через 2^32 мс (49,7 суток) разность
+    // millis обнулится и часы шлюза уйдут на 49 суток назад.
+    const uint32_t sec = (clock_.nowMs() - baseMs_) / 1000;
+    unixBase_ += sec;
+    baseMs_ += sec * 1000;
+    return unixBase_;
 }
 
 void Gateway::takeServerTime() {

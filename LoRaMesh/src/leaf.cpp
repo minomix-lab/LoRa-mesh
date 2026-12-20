@@ -295,6 +295,7 @@ bool Leaf::buildPacket() {
     h.role = Role::Leaf;
     h.device = cfg_.deviceId;
     h.seq = state_.takeSeq();
+    state_.save(storage_);  // сброс посреди сеанса не повторит номер пакета (проверка кода, 21.12)
     h.hops = cfg_.initialHops > kMaxHops ? kMaxHops : cfg_.initialHops;
     h.flags = flags::NeedAck;
     if (exactFlag != 0) h.flags |= flags::TimeExact;
@@ -417,6 +418,9 @@ bool Leaf::checkAck(const uint8_t* buf, size_t len) {
         notify(LeafEvent::Acked, seq_);
     }
     takeCommands(buf, len);  // Н-02: команды из почтового ящика соседа
+    // Доставленные замеры и выполненные команды - сразу в память во сне:
+    // сброс до конца сеанса не повторит ни замеры, ни команды.
+    state_.save(storage_);
     if (more) {  // Н-06: у соседа есть ещё команды - слушать ещё окно
         waitMore_ = true;
         untilMs_ = clock_.nowMs() + moreWindow;
@@ -620,6 +624,7 @@ bool Leaf::buildResult() {
     h.role = Role::Leaf;
     h.device = cfg_.deviceId;
     h.seq = state_.takeSeq();
+    state_.save(storage_);
     h.hops = cfg_.initialHops > kMaxHops ? kMaxHops : cfg_.initialHops;
     h.flags = flags::NeedAck;
     if (battery_ == BatteryState::Low) h.flags |= flags::LowBattery;

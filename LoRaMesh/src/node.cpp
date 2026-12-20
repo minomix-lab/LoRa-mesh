@@ -60,6 +60,9 @@ void Node::loop() {
         lastExpireMs_ = now;
         fwd_.dedup().expire(now);
         mailbox_.expire(now);
+        // Маяк устарел - забыть сразу: через 2^32 мс (49,7 суток) разность
+        // времён снова стала бы малой и «путь к шлюзу» ожил бы (В-12).
+        if (heardBeacon_ && now - lastBeaconMs_ >= cfg_.beaconPeriodMs) heardBeacon_ = false;
     }
 }
 

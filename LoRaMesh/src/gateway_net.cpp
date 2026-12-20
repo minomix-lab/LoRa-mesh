@@ -112,7 +112,8 @@ int HttpLink::getDownlink(const char* path, char* out, size_t cap, size_t& outLe
         WiFiClient* stream = http.getStreamPtr();
         const int total = http.getSize();  // -1 - длина не сказана
         const uint32_t start = millis();
-        while (outLen + 1 < cap && (total < 0 || static_cast<int>(outLen) < total) &&
+        // Ответ без тела (204, соединение закрыто): потока нет - нечего читать.
+        while (stream != nullptr && outLen + 1 < cap && (total < 0 || static_cast<int>(outLen) < total) &&
                millis() - start < kTimeoutMs) {
             const int avail = stream->available();
             if (avail <= 0) {
