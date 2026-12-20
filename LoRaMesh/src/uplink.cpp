@@ -243,7 +243,7 @@ size_t Uplink::buildJson(uint16_t gatewayId, uint32_t nowMs, char* out, size_t c
     return w.len;
 }
 
-size_t Uplink::buildDownlinkQuery(uint16_t gatewayId, char* out, size_t cap) {
+size_t Uplink::buildDownlinkQuery(uint16_t gatewayId, char* out, size_t cap, bool restarted) {
     reported_ = 0;
     if (out == nullptr || cap == 0) return 0;
     Writer w(out, cap);
@@ -261,6 +261,7 @@ size_t Uplink::buildDownlinkQuery(uint16_t gatewayId, char* out, size_t cap) {
             w.num(statuses_[i].id);
         }
     }
+    if (restarted) w.str("&restarted=1");
     if (!w.ok) {
         out[0] = '\0';
         return 0;

@@ -63,6 +63,7 @@ void Gateway::begin() {
         return g.uplink().size() == 0 && g.uplink().statusCount() == 0;
     }, this);
     polledOnce_ = false;
+    restartNotice_ = true;
 }
 
 void Gateway::setUnixTime(uint32_t unixSec) {
@@ -150,11 +151,13 @@ void Gateway::sendUplink(uint32_t now) {
 void Gateway::poll(uint32_t now) {
     polledOnce_ = true;
     lastPollMs_ = now;
-    if (uplink_.buildDownlinkQuery(cfg_.deviceId, query_, sizeof(query_)) == 0) return;
+    if (uplink_.buildDownlinkQuery(cfg_.deviceId, query_, sizeof(query_), restartNotice_) == 0) return;
     size_t outLen = 0;
     reply_[0] = 0;
     const int code = link_.getDownlink(query_, reply_, sizeof(reply_), outLen);
     uplink_.onDownlinkResponse(code);
+    // Отметка «перезапустился» - пока сервер её не принял (первый опрос мог не дойти).
+    if (code >= 200 && code < 300) restartNotice_ = false;
     takeServerTime();
     ++stats_.polls;
     notify(GatewayEvent::Polled, code);

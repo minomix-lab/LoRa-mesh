@@ -764,6 +764,7 @@ public:
     int ncmd = 0;
     bool repeat = true;  // отдавать снова, пока нет результата
     int handed = 0;
+    int restarts = 0;    // опросов с отметкой «шлюз перезапустился» (D4)
     Results results;     // результаты, дошедшие до сервера
 
     void add(uint16_t target, uint16_t id, uint16_t code, const uint8_t* v = nullptr, size_t len = 0) {
@@ -792,7 +793,8 @@ public:
         }
         return 200;
     }
-    int getDownlink(const char*, char* out, size_t cap, size_t& outLen) override {
+    int getDownlink(const char* path, char* out, size_t cap, size_t& outLen) override {
+        if (strstr(path, "restarted=1") != nullptr) ++restarts;
         size_t pos = static_cast<size_t>(snprintf(out, cap, "{\"packets\":["));
         bool first = true;
         for (int k = 0; k < ncmd; ++k) {
@@ -885,6 +887,23 @@ struct CmdNet {
         for (uint32_t k = 0; k < 20000 && leaf->running(); ++k) step();
         run(8000);  // результат идёт до шлюза и на сервер
         return leaf->result();
+    }
+    // Шлюз перезагрузился (кнопка RST): узел, ящик, очередь - новые и пустые.
+    void rebootGateway() {
+        const bool withNode = node != nullptr;
+        delete gw;
+        delete parser;
+        delete uplink;
+        delete gwNode;
+        const Config& gc = withNode ? cfg2 : cfg1;
+        IClock& gcl = withNode ? static_cast<IClock&>(c2) : static_cast<IClock&>(c1);
+        gwNode = new Node(gc, gcl, withNode ? r2 : r1);
+        gwNode->begin();
+        uplink = new Uplink(gc);
+        parser = new DownlinkParser();
+        gw = new Gateway(gc, gcl, *gwNode, server, *uplink, *parser);
+        gw->begin();
+        gwNode->onPacket([](const ReceivedPacket& p, void* c) { static_cast<Gateway*>(c)->onReceived(p); }, gw);
     }
     Mailbox& neighborBox() { return node != nullptr ? node->mailbox() : gwNode->mailbox(); }
 };
@@ -1034,6 +1053,54 @@ void test_net_broadcast() {
     TEST_ASSERT_TRUE(from[2]);
 }
 
+// D4, случай из проверки 6а (лист - шлюз напрямую): команда лежала в ящике
+// шлюза, шлюз перезагрузился - команда пропала. Пока сервер не повторил,
+// лист её не получает; повтор с тем же номером - лист выполняет; ещё один
+// повтор - не выполняет второй раз, а повторяет результат (Н-05).
+// Перезапущенный шлюз сообщает о себе серверу ровно в одном опросе.
+void test_net_gateway_reboot_loses_mailbox() {
+    CmdNet net(false);
+    net.server.repeat = false;  // как заглушка: повтор только через t_хран
+    int calls = 0;
+    net.leaf->onCommand([](const Command&, CommandReply&, void* ctx) {
+        ++*static_cast<int*>(ctx);
+        return true;
+    }, &calls);
+    net.run(3000);
+    net.session(100);
+    net.server.add(kLeafId, 39, 90);
+    net.run(6000);
+    TEST_ASSERT_EQUAL(1, net.gwNode->mailbox().pending(kLeafId));
+    TEST_ASSERT_EQUAL(1, net.server.restarts);  // первый опрос после включения
+
+    net.rebootGateway();
+    net.run(6000);
+    TEST_ASSERT_EQUAL(2, net.server.restarts);
+    TEST_ASSERT_EQUAL(0, net.gwNode->mailbox().total());
+    net.session(400);  // команды в ящике нет
+    TEST_ASSERT_EQUAL(0, calls);
+    TEST_ASSERT_EQUAL(0, net.server.results.n);
+    TEST_ASSERT_TRUE(net.gwNode->mailbox().isNeighbor(kLeafId));  // лист снова известен
+
+    net.server.handed = 0;  // прошло t_хран: сервер повторяет команду 39
+    net.run(6000);
+    TEST_ASSERT_EQUAL(1, net.gwNode->mailbox().pending(kLeafId));
+    net.session(700);
+    TEST_ASSERT_EQUAL(1, calls);
+    TEST_ASSERT_EQUAL(1, net.server.results.n);
+    TEST_ASSERT_EQUAL(39, net.server.results.id[0]);
+
+    net.server.cmds[0].done = false;  // результат «потерялся», сервер повторил ещё раз
+    net.server.handed = 0;
+    net.run(6000);
+    net.session(1000);
+    TEST_ASSERT_EQUAL(1, calls);  // не выполнена второй раз
+    TEST_ASSERT_EQUAL(1, net.leaf->stats().commandRepeats);
+    TEST_ASSERT_EQUAL(2, net.server.results.n);
+    TEST_ASSERT_EQUAL(39, net.server.results.id[1]);
+    TEST_ASSERT_EQUAL(2, net.server.restarts);  // отметка не повторялась
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_read_uint_le);
@@ -1073,5 +1140,6 @@ int main() {
     RUN_TEST(test_net_leaf_gateway_direct);
     RUN_TEST(test_net_command_to_gateway);
     RUN_TEST(test_net_broadcast);
+    RUN_TEST(test_net_gateway_reboot_loses_mailbox);
     return UNITY_END();
 }

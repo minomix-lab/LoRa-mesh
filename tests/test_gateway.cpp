@@ -283,7 +283,7 @@ void test_downlink_to_air_and_report() {
     commandJson(b.server.downlinkBody, sizeof(b.server.downlinkBody), 17, 7);
     b.run(10);
     TEST_ASSERT_EQUAL(1, b.server.gets);
-    TEST_ASSERT_EQUAL_STRING("/downlink?gateway=1", b.server.lastQuery);
+    TEST_ASSERT_EQUAL_STRING("/downlink?gateway=1&restarted=1", b.server.lastQuery);
     TEST_ASSERT_EQUAL(1, b.gw->stats().downlinkAir);
     strcpy(b.server.downlinkBody, "{\"packets\":[]}");
     b.run(3000);
@@ -355,6 +355,31 @@ void test_http_date() {
     TEST_ASSERT_EQUAL_UINT32(0, parseHttpDate("Sat, 19 Xyz 2026 21:00:00 GMT"));
 }
 
+// D4: отметка «перезапустился» - в первом опросе после включения; не дошла
+// до сервера (нет ответа, сбой) - повторяется, принята - больше не ставится;
+// новый begin() (перезагрузка) - снова.
+void test_restart_notice() {
+    Bench b;
+    b.server.downlinkCode = 503;
+    b.run(10);
+    TEST_ASSERT_EQUAL(1, b.server.gets);
+    TEST_ASSERT_EQUAL_STRING("/downlink?gateway=1&restarted=1", b.server.lastQuery);
+    b.run(Config().pollPeriodMs);
+    TEST_ASSERT_EQUAL(2, b.server.gets);
+    TEST_ASSERT_EQUAL_STRING("/downlink?gateway=1&restarted=1", b.server.lastQuery);
+    b.server.downlinkCode = 200;
+    b.run(Config().pollPeriodMs);
+    TEST_ASSERT_EQUAL(3, b.server.gets);
+    TEST_ASSERT_EQUAL_STRING("/downlink?gateway=1&restarted=1", b.server.lastQuery);
+    b.run(Config().pollPeriodMs);
+    TEST_ASSERT_EQUAL(4, b.server.gets);
+    TEST_ASSERT_EQUAL_STRING("/downlink?gateway=1", b.server.lastQuery);
+    b.gw->begin();
+    b.run(10);
+    TEST_ASSERT_EQUAL(5, b.server.gets);
+    TEST_ASSERT_EQUAL_STRING("/downlink?gateway=1&restarted=1", b.server.lastQuery);
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_packet_reaches_server);
@@ -369,5 +394,6 @@ int main() {
     RUN_TEST(test_ntp_wins_over_server_time);
     RUN_TEST(test_only_server_types);
     RUN_TEST(test_http_date);
+    RUN_TEST(test_restart_notice);
     return UNITY_END();
 }

@@ -274,6 +274,9 @@ void test_downlink_query_and_statuses() {
     TEST_ASSERT_TRUE(strstr(q, "sent=2147483646,") != nullptr);  // старейшая забыта
     TEST_ASSERT_TRUE(strstr(q, "2147483647") == nullptr);
     TEST_ASSERT_TRUE(strstr(q, "&rejected=100") != nullptr);
+    // Самый длинный адрес с отметкой «перезапустился» (D4) тоже влезает.
+    TEST_ASSERT_TRUE(u.buildDownlinkQuery(65535, q, sizeof(q), true) > 0);
+    TEST_ASSERT_TRUE(strstr(q, "&rejected=100&restarted=1") != nullptr);
     char small[20];
     TEST_ASSERT_EQUAL(0, u.buildDownlinkQuery(1, small, sizeof(small)));
     // Отметки не влияют на очередь пакетов.
