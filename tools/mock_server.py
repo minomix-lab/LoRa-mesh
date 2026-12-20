@@ -346,6 +346,12 @@ class MockServer:
         self.last_poll = None
         self.last_uplink = None
         self.channel = None           # канал последнего обращения шлюза (WIFI или USB)
+        # D4: шлюз после перезапуска (restarted=1) не помнит соседей-листов
+        # и выбросил бы команду листу (Н-12). Поэтому команды листу через
+        # него придерживаются, пока от листа не придёт пакет через этот шлюз.
+        self.restarts = {}            # шлюз -> когда перезапустился
+        self.heard = {}               # шлюз -> устройства, чьи пакеты он принёс после перезапуска
+        self.leaves = set()           # устройства, приславшие пакет с ролью «лист»
         self.stats = {"packets": 0, "duplicates": 0, "bad": 0, "sample_duplicates": 0}
 
     def say(self, text, now):
@@ -362,6 +368,8 @@ class MockServer:
         if len(packets) > MAX_PACKETS:
             return 400, {"error": f"больше {MAX_PACKETS} пакетов за раз"}
         gateway = body.get("gateway", "?")
+        if not isinstance(gateway, int) or isinstance(gateway, bool):
+            gateway = "?"
         result = {"accepted": 0, "duplicates": 0, "bad": 0}
         with self.lock:
             self.last_uplink = now
@@ -396,6 +404,11 @@ class MockServer:
         except PacketError as e:
             self.say(f"шлюз {gateway}: испорченный пакет ({e}): {raw.hex(' ')}", now)
             return "bad"
+        self.heard.setdefault(gateway, set()).add(h["device"])
+        if h["role"] == ROLE_LEAF:
+            self.leaves.add(h["device"])
+        else:
+            self.leaves.discard(h["device"])
         key = (h["device"], h["seq"])
         if key in self.seen:
             self.say(f"устройство {h['device']}, пакет {h['seq']}: повтор, отброшен", now)
@@ -556,12 +569,24 @@ class MockServer:
             self.say(f"команда {cmd_id} отменена", now)
             return True
 
-    def downlink(self, reports, now, channel=WIFI):
+    def downlink(self, reports, now, channel=WIFI, gateway=None, restarted=False):
         """Отчёты шлюза [(номер, "sent"|"rejected")] и выдача команд.
-        Возвращает {"packets": [{"id":..., "data": base64}]}."""
+        restarted - шлюз только что включился: его команды без результата
+        выдаются снова (D4). Возвращает {"packets": [{"id":..., "data": base64}]}."""
         with self.lock:
             self.last_poll = now
             self.channel = channel
+            if restarted:
+                self.restarts[gateway] = now
+                self.heard[gateway] = set()
+                again = [c for c in self.commands.values() if c["state"] in (WAITING, SENT)
+                         and c["handed"] is not None and c.get("gateway") == gateway]
+                self.say(f"шлюз {gateway} перезапустился"
+                         + (f": команды без результата ({', '.join(str(c['id']) for c in again)}) выдам снова"
+                            if again else ""), now)
+                for c in again:
+                    c["handed"] = None
+                    c["after_restart"] = True
             for cmd_id, status in reports:
                 cmd = self.commands.get(cmd_id)
                 if cmd is None or cmd["state"] not in (WAITING, SENT):
@@ -580,13 +605,28 @@ class MockServer:
                     continue
                 if cmd["handed"] is not None and now - cmd["handed"] < self.retry:
                     continue
+                if self.hold_for_restart(cmd, gateway, now):
+                    continue
                 packets.append({"id": cmd["id"], "data": base64.b64encode(self.build(cmd)).decode()})
-                if cmd["handed"] is not None:
+                if cmd.pop("after_restart", False):
+                    self.say(f"шлюз {gateway} перезапустился - повторяю команду {cmd['id']} "
+                             f"(попытка {cmd['tries'] + 1})", now)
+                    cmd["state"] = WAITING
+                elif cmd["handed"] is not None:
                     self.say(f"команда {cmd['id']}: результата нет, повторяю (попытка {cmd['tries'] + 1})", now)
                     cmd["state"] = WAITING
                 cmd["handed"] = now
+                cmd["gateway"] = gateway
                 cmd["tries"] += 1
             return {"packets": packets}
+
+    def hold_for_restart(self, cmd, gateway, now):
+        """Придержать команду листу: шлюз недавно (меньше t_хран назад)
+        перезапустился и ещё не приносил пакетов этого листа."""
+        since = self.restarts.get(gateway)
+        device = cmd["device"]
+        return (since is not None and now - since < self.retry and device in self.leaves
+                and device not in self.heard.get(gateway, ()))
 
     def build(self, cmd):
         # Каждой выдаче - новый номер пакета, номер команды прежний:
@@ -766,7 +806,13 @@ def process_downlink_get(core, path_and_query, now, channel=WIFI):
         reports = parse_reports_query(url.query)
     except ValueError:
         return 400, {"error": "sent и rejected - номера через запятую"}
-    return 200, core.downlink(reports, now, channel)
+    q = parse_qs(url.query)
+    try:
+        gateway = int(q.get("gateway", [""])[0])
+    except ValueError:
+        gateway = "?"
+    restarted = q.get("restarted", ["0"])[0] == "1"
+    return 200, core.downlink(reports, now, channel, gateway, restarted)
 
 
 class Handler(BaseHTTPRequestHandler):

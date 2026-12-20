@@ -125,7 +125,9 @@ public:
     // Записать адрес опроса без сервера: "/downlink?gateway=1&sent=17,18&rejected=19"
     // со всеми накопленными отметками. Шлюз приписывает его к адресу
     // сервера. Возвращает длину или 0, если cap мал (нужно kQuerySize).
-    size_t buildDownlinkQuery(uint16_t gatewayId, char* out, size_t cap);
+    // restarted - дописать "&restarted=1": шлюз только что включился, его
+    // почтовый ящик пуст, сервер выдаёт его команды без результата снова (D4).
+    size_t buildDownlinkQuery(uint16_t gatewayId, char* out, size_t cap, bool restarted = false);
     // Ответ на этот опрос: 2xx - отметки дошли и забываются; 4xx (кроме
     // 408, 429) - тоже забываются, повтор не поможет; нет ответа и 5xx -
     // уйдут со следующим опросом.

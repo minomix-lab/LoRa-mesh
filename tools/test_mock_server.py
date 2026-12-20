@@ -317,6 +317,62 @@ class Commands(unittest.TestCase):
         self.assertEqual([], core.downlink([], T0 + 9999)["packets"])  # выполненную не повторяем
         self.assertIn("команда 5 выполнена", lines[-1])
 
+    def test_gateway_restart_rehands_its_commands(self):
+        # D4: шлюз 1 перезапустился - его команды без результата выдаются
+        # снова, не дожидаясь t_хран; выполненные и выданные другому шлюзу - нет.
+        core, lines = quiet_server(retry=1800)
+        core.queue_command(1, "status", T0)      # 5: выполнится
+        core.queue_command(2, "status", T0)      # 6: результата нет
+        self.assertEqual([5, 6], [p["id"] for p in core.downlink([], T0, gateway=1)["packets"]])
+        core.queue_command(3, "status", T0 + 10)  # 7: выдана шлюзу 2
+        self.assertEqual([7], [p["id"] for p in core.downlink([], T0 + 10, gateway=2)["packets"]])
+        core.uplink(uplink_body(result_packet(1, 18, 5)), T0 + 20)
+        out = core.downlink([], T0 + 60, gateway=1, restarted=True)["packets"]
+        self.assertEqual([6], [p["id"] for p in out])
+        self.assertIn("шлюз 1 перезапустился - повторяю команду 6", "\n".join(lines))
+        self.assertEqual([], core.downlink([], T0 + 90, gateway=1)["packets"])  # один раз
+        self.assertEqual(3, core.commands[6]["tries"] + 1)
+
+    def test_restart_holds_leaf_command_until_leaf_heard(self):
+        # Случай из проверки 6а: шлюз перезапустился и ещё не слышал лист 50 -
+        # команда листу ждёт его пакета через этот шлюз, иначе шлюз выбросит
+        # её (Н-12) и повтор будет только через t_хран.
+        core, lines = quiet_server(retry=1800)
+        core.uplink(uplink_body(data_packet(50, 1, int(T0), 60, [(1, [2300])])), T0)
+        core.queue_command(50, "status", T0)     # 5: лежала в ящике шлюза
+        core.downlink([], T0, gateway=1)
+        core.downlink([(5, "sent")], T0 + 30, gateway=1)
+        self.assertEqual([], core.downlink([], T0 + 60, gateway=1, restarted=True)["packets"])
+        core.queue_command(50, "poll", T0 + 70)  # 6: пришла после перезапуска
+        self.assertEqual([], core.downlink([], T0 + 90, gateway=1)["packets"])
+        core.uplink(uplink_body(data_packet(50, 2, int(T0) + 300, 60, [(1, [2300])])), T0 + 300)
+        out = core.downlink([], T0 + 310, gateway=1)["packets"]
+        self.assertEqual([5, 6], [p["id"] for p in out])
+        text = "\n".join(lines)
+        self.assertIn("шлюз 1 перезапустился: команды без результата (5) выдам снова", text)
+        self.assertIn("повторяю команду 5", text)
+        # Лист так и не пришёл - через t_хран после перезапуска команды выдаются как обычно.
+        core2, _ = quiet_server(retry=1800)
+        core2.uplink(uplink_body(data_packet(50, 1, int(T0), 60, [(1, [2300])])), T0)
+        core2.downlink([], T0, gateway=1, restarted=True)
+        core2.queue_command(50, "status", T0)
+        self.assertEqual([], core2.downlink([], T0 + 1799, gateway=1)["packets"])
+        self.assertEqual([5], [p["id"] for p in core2.downlink([], T0 + 1800, gateway=1)["packets"]])
+        # Команда узлу (не листу) не придерживается.
+        # Команда узлу (не листу) после перезапуска не придерживается, листу - да.
+        core2.queue_command(7, "status", T0 + 1800)
+        out = core2.downlink([], T0 + 1801, gateway=1, restarted=True)["packets"]
+        self.assertEqual([6], [p["id"] for p in out])
+
+    def test_restart_flag_in_query(self):
+        core, lines = quiet_server(retry=1800)
+        core.queue_command(1, "status", T0)
+        ms.process_downlink_get(core, "/downlink?gateway=1", T0)
+        code, body = ms.process_downlink_get(core, "/downlink?gateway=1&restarted=1", T0 + 30)
+        self.assertEqual((200, [5]), (code, [p["id"] for p in body["packets"]]))
+        code, body = ms.process_downlink_get(core, "/downlink?gateway=x&restarted=1", T0 + 60)
+        self.assertEqual((200, []), (code, body["packets"]))  # чужой «шлюз x» - не наши команды
+
     def test_state_report_shown_as_text(self):
         # Отчёт листа: заряд 3700 мВ, работает 1 ч 2 мин 3 с, перезагрузок 1,
         # доставлено 40, потеряно 2, в памяти 5, замер 10 с, отправка 120 с.
