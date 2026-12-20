@@ -164,7 +164,11 @@ void onGateway(GatewayEvent e, int32_t d, void*) {
 
 void sendTestPacket() {
     DataPacketWriter w;
-    w.begin(mesh.newHeader(PacketType::Data), kBatteryMains, gateway.unixTime(), 60, 1);
+    Header h = mesh.newHeader(PacketType::Data);
+    // Время точное - так и отметить; иначе в пакете «секунд назад» (0 - сейчас),
+    // а не UNIX-время (проверка 5в: пакет без отметки показывался 1970 годом).
+    if (gateway.hasTime()) h.flags |= flags::TimeExact;
+    w.begin(h, kBatteryMains, gateway.hasTime() ? gateway.unixTime() : 0, 60, 1);
     const int32_t value = testValue++;
     w.addSensor(1, 2, &value);
     if (gateway.sendOwn(w.data(), w.size()))

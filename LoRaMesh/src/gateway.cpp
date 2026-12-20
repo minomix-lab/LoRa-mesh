@@ -56,8 +56,12 @@ void Gateway::begin() {
         return static_cast<Gateway*>(c)->sendOwn(d, n);
     }, this);
     // Команда 6 шлюзу: перезагружаться, когда очередь на сервер пуста
-    // (результат команды дошёл до сервера).
-    node_.setRebootGuard([](void* c) { return static_cast<Gateway*>(c)->uplink().size() == 0; }, this);
+    // (результат команды дошёл до сервера) и сервер узнал, какие его
+    // пакеты ушли в эфир (отметки уходят со следующим опросом).
+    node_.setRebootGuard([](void* c) {
+        Gateway& g = *static_cast<Gateway*>(c);
+        return g.uplink().size() == 0 && g.uplink().statusCount() == 0;
+    }, this);
     polledOnce_ = false;
 }
 

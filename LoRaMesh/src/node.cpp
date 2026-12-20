@@ -257,7 +257,8 @@ void Node::executeOwn(const Command& c) {
                 break;
         }
     }
-    done_.remember(c.id, reply.status);
+    // «Занято» - не окончательный ответ: повтор от сервера выполнится заново.
+    if (reply.status != CommandStatus::Busy) done_.remember(c.id, reply.status);
     ++stats_.commands;
     notify(NodeEvent::CommandDone, c.id | (static_cast<uint32_t>(reply.status) << 16));
     sendResult(c.id, reply);
@@ -396,6 +397,7 @@ bool Node::queueAck(uint16_t to, uint16_t toSeq, int16_t rssi, bool withMail) {
     e.leafSeq = toSeq;
     e.ackSeq = firstSeq;
     e.parts = parts;
+    e.withMail = given > 0;
     e.untilMs = now + pause + cfg_.ackWaitMs + (parts - 1) * radio_.airTimeMs(kMaxPacket);
     return true;
 }
@@ -420,6 +422,9 @@ void Node::hearAck(const ReceivedPacket& p) {
         }
         if (e.leaf != h.device || e.leafSeq != a.ackSeq) continue;
         if (static_cast<uint16_t>(h.seq - e.ackSeq) < e.parts) continue;  // это наш же ответ
+        // Наш ответ несёт команды из ящика, а услышанный - нет (у того соседа
+        // ящик пуст): свой не отменять, иначе лист не получит команды.
+        if (e.withMail && a.commands == 0) continue;
         // Другой сосед уже ответил листу на этот пакет - наш ответ лишний.
         bool cancelled = false;
         for (uint8_t k = 0; k < e.parts; ++k)

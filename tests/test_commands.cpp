@@ -370,6 +370,27 @@ void test_leaf_repeat_keeps_status() {
     TEST_ASSERT_TRUE(b.heard.status[1] == CommandStatus::BadValue);
 }
 
+// Программа ответила «занято»: номер не запоминается, повтор от сервера
+// выполняется заново (а не только повторяет «занято»).
+void test_leaf_busy_retried() {
+    Bench b;
+    int calls = 0;
+    b.leaf->onCommand([](const Command&, CommandReply& reply, void* ctx) {
+        int& n = *static_cast<int*>(ctx);
+        reply.status = ++n == 1 ? CommandStatus::Busy : CommandStatus::Done;
+        return true;
+    }, &calls);
+    b.command(kLeafId, 35, 73);
+    b.session();
+    b.command(kLeafId, 35, 73);
+    b.t.ms += 60000;
+    b.session();
+    TEST_ASSERT_EQUAL(2, calls);
+    TEST_ASSERT_EQUAL(2, b.heard.n);
+    TEST_ASSERT_TRUE(b.heard.status[0] == CommandStatus::Busy);
+    TEST_ASSERT_TRUE(b.heard.status[1] == CommandStatus::Done);
+}
+
 // Команда 3: датчик выключен - его значение уходит как «нет значения»;
 // несуществующий датчик - «неверное значение» (Н-07).
 void test_leaf_sensor_off() {
@@ -1027,6 +1048,7 @@ int main() {
     RUN_TEST(test_leaf_user_command_handler);
     RUN_TEST(test_leaf_repeat_not_executed);
     RUN_TEST(test_leaf_repeat_keeps_status);
+    RUN_TEST(test_leaf_busy_retried);
     RUN_TEST(test_leaf_sensor_off);
     RUN_TEST(test_leaf_sample_now);
     RUN_TEST(test_leaf_report_state);

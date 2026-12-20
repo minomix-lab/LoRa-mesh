@@ -461,7 +461,8 @@ void Leaf::runCommand(const Command& c) {
         reply = CommandReply();
         executeDefault(c, reply);
     }
-    state_.rememberCommand(c.id, reply.status);
+    // «Занято» - не окончательный ответ: повтор от сервера выполнится заново.
+    if (reply.status != CommandStatus::Busy) state_.rememberCommand(c.id, reply.status);
     ++stats_.commands;
     notify(LeafEvent::CommandDone, c.id | (static_cast<uint32_t>(reply.status) << 16));
     queueResult(c.id, reply);

@@ -300,6 +300,13 @@ void loop() {
     printTime(leaf.nowSec(), leaf.timeExact());
     Serial.printf(", %s, в памяти %u замеров\n", loadName(load),
                   (unsigned)leaf.leaf().state().count());
+    // Периоды могли поменять команды с сервера (они хранятся в памяти во сне).
+    const uint32_t measureSec = leaf.leaf().state().measurePeriodMs() / 1000;
+    const uint32_t sendSec = leaf.leaf().state().sendPeriodMs() / 1000;
+    if (leaf.resetReason() != ResetReason::DeepSleep &&
+        (measureSec != leaf.config().measurePeriodMs / 1000 || sendSec != leaf.config().sendPeriodMs / 1000))
+        Serial.printf("периоды заданы командой с сервера: замер раз в %lu с, отправка раз в %lu с\n",
+                      (unsigned long)measureSec, (unsigned long)sendSec);
 
     if (leaf.measureDue()) {
         const uint32_t salt = leaf.wakeCount();
