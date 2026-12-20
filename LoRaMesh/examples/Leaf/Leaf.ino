@@ -147,6 +147,16 @@ void onLeafEvent(LeafEvent ev, uint32_t detail, void*) {
             printTime(detail, true);
             Serial.println();
             break;
+        case LeafEvent::TimeInvalid:
+            Serial.println("часы показывают время раньше 2026 года - считаю его неточным (Т-05)");
+            break;
+        case LeafEvent::TimeStale:
+            Serial.printf("часы давно не подводили, могли уйти на %lu с - время неточное (Т-07)\n",
+                          (unsigned long)detail);
+            break;
+        case LeafEvent::TimeJump:
+            Serial.printf("часы ушли на %lu с - время замеров пересчитано (Т-06)\n", (unsigned long)detail);
+            break;
     }
 }
 

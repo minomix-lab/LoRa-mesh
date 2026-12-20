@@ -69,6 +69,7 @@ struct Bench {
     Bench() {
         medium.link(0, 1, -50);
         cfg0.deviceId = 7;
+        cfg0.timeRequestOnStart = false;  // проверка ниже повторяет номер прошлого пакета
         cfg1.deviceId = 1;
         node0 = new Node(cfg0, clock0, radio0);
         gwNode = new Node(cfg1, clock1, radio1);

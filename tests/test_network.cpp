@@ -36,10 +36,13 @@ struct Net {
         int id;
     } ctx[kMax];
 
-    explicit Net(int count, const Config& base = Config()) : n(count) {
+    explicit Net(int count, const Config& base = Config(), bool timeRequests = false) : n(count) {
         for (int i = 0; i < n; ++i) {
             Config cfg = base;
             cfg.deviceId = static_cast<uint16_t>(100 + i);
+            // Здесь проверяется затопление: запрос времени при включении
+            // (Т-08) добавил бы лишние передачи. Он проверяется отдельно.
+            if (!timeRequests) cfg.timeRequestOnStart = false;
             clock[i] = new FakeClock(t, 1000 + 77 * i);
             radio[i] = new FakeRadio(medium, i);
             node[i] = new Node(cfg, *clock[i], *radio[i]);

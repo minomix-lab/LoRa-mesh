@@ -28,6 +28,12 @@
 // подводит часы листа; замеры, записанные по своим часам, переводятся
 // на точное время. После сеанса скетч берёт nowSec() и, если
 // timeChanged(), ставит свои часы (на ESP32 - часы, идущие во сне).
+// Правила времени (C4, timekeeper.h): время раньше Y_мин - неточное
+// (Т-05); давно не подводили и часы могли уйти больше Δt_доп - неточное
+// (Т-07), замеры уходят как «секунд назад» (Т-03); подвели больше чем на
+// t_зад - время замеров с прошлой подводки пересчитывается по прямой,
+// расписание сдвигается (Т-06); микросхему часов сеть подводит, только
+// если разошлись больше Δt_доп (Т-04).
 //
 // Файл без Arduino.h и без динамической памяти; время, радио и память -
 // только через platform.h. Проверяется на компьютере (tests/test_leaf.cpp).
@@ -40,6 +46,7 @@
 #include "leaf_state.h"
 #include "packet.h"
 #include "platform.h"
+#include "timekeeper.h"
 
 namespace loramesh {
 
@@ -84,6 +91,9 @@ enum class LeafEvent : uint8_t {
     NoAck,            // никто не подтвердил (detail - номер пакета)
     TxError,          // радио не смогло передать
     TimeSet,          // часы подведены по подтверждению (detail - UNIX-время)
+    TimeInvalid,      // часы показывают время раньше Y_мин - считаю неточным (Т-05, detail - секунды)
+    TimeStale,        // давно не подводили, часы могли уйти больше Δt_доп - неточное (Т-07, detail - возможная ошибка, с)
+    TimeJump,         // подвели больше чем на t_зад - время замеров пересчитано (Т-06, detail - на сколько, с)
 };
 
 class Leaf {
@@ -157,6 +167,11 @@ public:
     void end();
 
     // --- Время ---
+    // Откуда точное время, которое скетч даёт в begin: по умолчанию - из
+    // сети (часы платы, подведённые по подтверждению). Rtc - микросхема
+    // часов: она не стареет так быстро, и сеть подводит её, только если
+    // они разошлись больше чем на Δt_доп (Т-04).
+    void setTimeSource(TimeQuality q) { source_ = q; }
     uint32_t nowSec();                  // сейчас по часам листа
     bool timeExact() const { return exact_; }
     bool timeChanged() const { return timeChanged_; }  // подвели за это пробуждение
@@ -189,7 +204,7 @@ private:
     void retryOrGiveUp(uint32_t now);
     void pauseRandom(uint32_t now);
     bool checkAck(const uint8_t* buf, size_t len);
-    void applyTime(uint32_t unixSec);
+    void applyTime(uint32_t unixSec, size_t ackLen);
     SessionResult finish(SessionResult r);
     uint32_t jitterSec(uint32_t period) const;
     static bool due(uint32_t now, uint32_t at) { return static_cast<int32_t>(now - at) >= 0; }
@@ -206,6 +221,7 @@ private:
     uint32_t baseMs_ = 0;
     bool exact_ = false;
     bool timeChanged_ = false;
+    TimeQuality source_ = TimeQuality::Network;
 
     BatteryState battery_ = BatteryState::Unknown;
     uint16_t batteryMv_ = 0;

@@ -19,6 +19,13 @@
 // номер устройства - номер листа-адресата, номер пакета - свой счётчик
 // узла; номер пакета листа, на который это ответ, лежит внутри (ackSeq).
 //
+// Время (timekeeper.h, Т-08): узел, включившийся без точного времени,
+// один раз (после случайной паузы) рассылает соседям запрос времени.
+// Отвечает сосед с точным временем, услышавший запрос напрямую, -
+// подтверждением на этот запрос, как листу (с временем и «путём к
+// шлюзу»), с паузой по силе сигнала; услышал ответ другого соседа -
+// свой отменяет (как Э-03). Маяк подводит часы по правилам timekeeper.h.
+//
 // Файл без Arduino.h: проверяется на компьютере.
 #pragma once
 
@@ -29,6 +36,7 @@
 #include "forwarder.h"
 #include "packet.h"
 #include "platform.h"
+#include "timekeeper.h"
 
 namespace loramesh {
 
@@ -52,6 +60,9 @@ public:
         uint32_t leafAcks = 0;       // подтверждений листам поставлено в очередь
         uint32_t leafAcksCancelled = 0;  // из них отменено: ответил другой сосед (Э-03)
         uint32_t beacons = 0;        // услышано маяков
+        uint32_t timeRequests = 0;   // своих запросов времени отправлено (Т-08)
+        uint32_t timeReplies = 0;    // ответов на чужие запросы времени
+        uint32_t timeAccepted = 0;   // раз часы подведены по сети
     };
 
     using PacketHandler = void (*)(const ReceivedPacket& p, void* ctx);
@@ -83,11 +94,13 @@ public:
     }
 
     // --- Время и путь к шлюзу (для ответа листу) ---
-    // Точное время (UNIX, секунды): от шлюза (NTP, сервер) или из маяка.
-    void setUnixTime(uint32_t unixSec);
-    // Сейчас по точным часам; 0 - время неизвестно.
+    // Точное время (UNIX, секунды) от шлюза: из интернета (NTP, сервер).
+    // Маяк и ответ на запрос времени узел обрабатывает сам (timekeeper.h).
+    void setUnixTime(uint32_t unixSec, TimeQuality q = TimeQuality::Internet);
+    // Сейчас по точным часам; 0 - время неизвестно или устарело.
     uint32_t unixTime();
-    bool hasTime() const { return timeSet_; }
+    bool hasTime() { return time_.exact(); }
+    Timekeeper& time() { return time_; }
     // Есть ли путь к шлюзу: узел сам шлюз или за последние T_мая слышал маяк.
     bool hasGatewayPath();
 
@@ -112,6 +125,9 @@ private:
     void handlePacket(const ReceivedPacket& p);
     void answerLeaf(const ReceivedPacket& p);
     void hearAck(const ReceivedPacket& p);
+    void answerTimeRequest(const ReceivedPacket& p);
+    void sendTimeRequest();
+    bool queueAck(uint16_t to, uint16_t toSeq, int16_t rssi);
     uint32_t replyPauseMs(int16_t rssi);
 
     Config cfg_;
@@ -122,9 +138,10 @@ private:
     uint16_t seq_ = 0;
     Role role_ = Role::Node;
     uint32_t lastExpireMs_ = 0;
-    bool timeSet_ = false;
-    uint32_t unixBase_ = 0;  // точное время в момент timeBaseMs_
-    uint32_t timeBaseMs_ = 0;
+    Timekeeper time_;
+    bool timeRequestPending_ = false;  // Т-08: запрос времени ещё не отправлен
+    uint32_t timeRequestAtMs_ = 0;
+    uint16_t timeRequestSeq_ = 0;      // номер нашего запроса (ответ - на него)
     bool heardBeacon_ = false;
     uint32_t lastBeaconMs_ = 0;
     PendingAck pending_[kPendingAcks] = {};
