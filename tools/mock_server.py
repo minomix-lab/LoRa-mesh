@@ -44,6 +44,7 @@ WEB_FILES = {
 }
 MAX_BODY = 64 * 1024     # больше шлюз за раз не пришлёт
 MAX_PACKETS = 64         # пакетов в одном запросе /uplink
+MAX_DOWNLINK = 4         # команд в одном ответе /downlink: больше шлюз не берёт (Config::downlinkMaxPackets)
 MAX_ROWS = 300           # строк замеров в памяти для панели
 MAX_LOG = 200            # строк журнала для панели
 MAX_ARCHIVE = 100000     # замеров в памяти для выгрузки (/export.csv)
@@ -604,6 +605,8 @@ class MockServer:
                     self.say(f"шлюз отклонил команду {cmd_id}: пакет испорчен", now)
             packets = []
             for cmd in self.commands.values():
+                if len(packets) >= MAX_DOWNLINK:
+                    break  # остальные - в следующем опросе, а не через t_хран
                 if cmd["state"] not in (WAITING, SENT):
                     continue
                 if cmd["handed"] is not None and now - cmd["handed"] < self.retry:

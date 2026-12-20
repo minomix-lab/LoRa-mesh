@@ -583,6 +583,87 @@ void test_sleep_cycle_like_example() {
     TEST_ASSERT_EQUAL(1, b.heard.last[kHeaderSize + 5]);  // шаг 1 × 10 с
 }
 
+// Проверка кода (21.12): плата сбросилась посреди сеанса (первый пакет
+// подтверждён, второй передаётся). Память во сне уцелела - после сброса
+// лист не повторяет номер пакета и не теряет замеры: до узла доходят все
+// 61 замер новыми пакетами, ни один не отброшен как копия.
+void test_reset_mid_session_keeps_seq_and_samples() {
+    FakeTime t;
+    FakeMedium medium{t};
+    FakeClock lc{t, 5}, nc{t, 9};
+    FakeRadio lr{medium, 0}, nr{medium, 1};
+    FakeStorage st;
+    medium.link(0, 1, -60);
+    Config lcfg, ncfg;
+    lcfg.deviceId = 50;
+    ncfg.deviceId = 2;
+    Node node(ncfg, nc, nr);
+    node.begin();
+    node.setRole(Role::Gateway);
+    node.setUnixTime(1800000000UL);
+    struct Count { int fresh = 0, dup = 0, samples = 0; } c;
+    node.onPacket([](const ReceivedPacket& p, void* ctx) {
+        Count& k = *static_cast<Count*>(ctx);
+        if (p.header.type != PacketType::Data) return;
+        if (p.result == RxResult::Duplicate) {
+            ++k.dup;
+            return;
+        }
+        ++k.fresh;
+        k.samples += p.data[kHeaderSize + 6];  // число замеров в пакете
+    }, &c);
+    Leaf* leaf = new Leaf(lcfg, lc, lr, st);
+    leaf->begin(1000, false, ResetReason::PowerOn);
+    leaf->setSensors(kCodes, kWidths, 2);
+    for (int i = 0; i < 60; ++i) {
+        if (i) t.ms += 60000;
+        const int32_t v[2] = {i, i};
+        leaf->addMeasurement(v);
+    }
+    leaf->end();
+    leaf->begin(leaf->nowSec(), false, ResetReason::DeepSleep);
+    leaf->setSensors(kCodes, kWidths, 2);
+    TEST_ASSERT_TRUE(leaf->startSession());
+    for (int k = 0; k < 20000 && leaf->stats().acked == 0; ++k) {
+        ++t.ms;
+        medium.tick();
+        node.loop();
+        leaf->loop();
+    }
+    for (int k = 0; k < 2000 && leaf->stats().transmissions < 2; ++k) {
+        ++t.ms;
+        medium.tick();
+        node.loop();
+        leaf->loop();
+    }
+    TEST_ASSERT_EQUAL(1, leaf->stats().acked);
+    TEST_ASSERT_EQUAL(2, leaf->stats().transmissions);
+    for (int k = 0; k < 3000; ++k) {  // второй пакет долетел, ответа лист уже не ждёт
+        ++t.ms;
+        medium.tick();
+        node.loop();
+    }
+    delete leaf;  // сброс: оперативная память пропала, память во сне - нет
+
+    Leaf again(lcfg, lc, lr, st);
+    TEST_ASSERT_TRUE(again.begin(5000, false, ResetReason::Other) == LeafState::LoadResult::Restored);
+    again.setSensors(kCodes, kWidths, 2);
+    t.ms += 60000;
+    const int32_t v[2] = {99, 99};
+    again.addMeasurement(v);
+    TEST_ASSERT_TRUE(again.startSession());
+    for (int k = 0; k < 40000 && again.running(); ++k) {
+        ++t.ms;
+        medium.tick();
+        node.loop();
+        again.loop();
+    }
+    TEST_ASSERT_TRUE(again.result() == SessionResult::Delivered);
+    TEST_ASSERT_EQUAL(0, again.state().count());
+    TEST_ASSERT_EQUAL(0, c.dup);
+    TEST_ASSERT_TRUE(c.samples >= 61);  // второй пакет мог дойти и до сброса
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_no_value_encoding);
@@ -601,5 +682,6 @@ int main() {
     RUN_TEST(test_next_wake);
     RUN_TEST(test_time_set_moves_schedule);
     RUN_TEST(test_sleep_cycle_like_example);
+    RUN_TEST(test_reset_mid_session_keeps_seq_and_samples);
     return UNITY_END();
 }

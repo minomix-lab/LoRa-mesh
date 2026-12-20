@@ -378,6 +378,15 @@ class Commands(unittest.TestCase):
         self.assertEqual([5], [p["id"] for p in core.downlink([], T0 + 70, gateway=1)["packets"]])
         self.assertNotIn("шлюз 2 перезапустился", "\n".join(lines))
 
+    def test_at_most_four_per_poll(self):
+        # Проверка кода (R): шлюз берёт из ответа не больше 4 пакетов, лишние
+        # выбрасывал, а заглушка считала их выданными и повторяла через 30 мин.
+        core, _ = quiet_server(retry=1800)
+        for d in range(6):
+            core.queue_command(d + 1, "status", T0)
+        self.assertEqual([5, 6, 7, 8], [p["id"] for p in core.downlink([], T0, gateway=1)["packets"]])
+        self.assertEqual([9, 10], [p["id"] for p in core.downlink([], T0 + 30, gateway=1)["packets"]])
+
     def test_restart_flag_in_query(self):
         core, lines = quiet_server(retry=1800)
         core.queue_command(1, "status", T0)

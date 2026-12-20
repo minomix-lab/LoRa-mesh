@@ -380,6 +380,19 @@ void test_restart_notice() {
     TEST_ASSERT_EQUAL_STRING("/downlink?gateway=1&restarted=1", b.server.lastQuery);
 }
 
+// Проверка кода (21.12): часы шлюза не уходят назад, когда millis
+// переходит через 2^32 мс (49,7 суток).
+void test_unix_time_after_millis_wrap() {
+    Bench b;
+    b.gw->setUnixTime(1800000000UL);
+    b.t.ms += 0xFFFFFFFFu;  // маяк раз в 12 ч всё равно спрашивает время
+    TEST_ASSERT_EQUAL_UINT32(1800000000UL + 4294967UL, b.gw->unixTime());
+    b.t.ms += 2000;
+    TEST_ASSERT_EQUAL_UINT32(1800000000UL + 4294969UL, b.gw->unixTime());
+    b.t.ms += 999;  // 4294967,295 + 2 + 0,999 с: доли секунды не теряются
+    TEST_ASSERT_EQUAL_UINT32(1800000000UL + 4294970UL, b.gw->unixTime());
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_packet_reaches_server);
@@ -395,5 +408,6 @@ int main() {
     RUN_TEST(test_only_server_types);
     RUN_TEST(test_http_date);
     RUN_TEST(test_restart_notice);
+    RUN_TEST(test_unix_time_after_millis_wrap);
     return UNITY_END();
 }
