@@ -45,8 +45,8 @@ class FakeRadio;
 
 class FakeMedium {
 public:
-    static constexpr int kMaxNodes = 16;
-    static constexpr int kMaxTx = 64;
+    static constexpr int kMaxNodes = 64;  // симуляция сети (T3) - до 50 устройств
+    static constexpr int kMaxTx = 256;
     static constexpr int16_t kNoLink = INT16_MIN;
 
     explicit FakeMedium(FakeTime& t) : t_(t) {
@@ -73,6 +73,17 @@ public:
     bool busyFor(int node) const;
     // Раздать передачи, которые закончились к текущему времени.
     void tick();
+    // Нет передач, которые ещё не розданы (симуляция может прыгнуть во времени).
+    bool idle() const {
+        for (const Tx& x : log_)
+            if (x.used && !x.delivered) return false;
+        return true;
+    }
+
+    // Каждый приём теряется с такой вероятностью (проценты; помехи, T3).
+    uint32_t lossPercent = 0;
+    uint32_t lossSeed = 12345;
+    uint32_t noiseLost = 0;      // сколько приёмов потеряно так
 
     uint32_t transmissions = 0;  // всего передач
     uint32_t collisions = 0;     // сколько раз приёмник потерял пакет из-за наложения
@@ -90,6 +101,12 @@ private:
     };
     static bool overlap(const Tx& a, const Tx& b) {
         return static_cast<int32_t>(a.start - b.end) < 0 && static_cast<int32_t>(b.start - a.end) < 0;
+    }
+
+    bool noise() {
+        if (lossPercent == 0) return false;
+        lossSeed = lossSeed * 1664525u + 1013904223u;
+        return (lossSeed >> 8) % 100 < lossPercent;
     }
 
     FakeTime& t_;
@@ -224,10 +241,13 @@ inline void FakeMedium::tick() {
                     break;
                 }
             }
-            if (lost)
+            if (lost) {
                 ++collisions;
-            else
+            } else if (noise()) {
+                ++noiseLost;
+            } else {
                 radios_[r]->deliver(x.data, x.len, rssi_[r][x.from]);
+            }
         }
     }
 }
