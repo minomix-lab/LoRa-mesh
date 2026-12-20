@@ -308,6 +308,27 @@ class Commands(unittest.TestCase):
         self.assertEqual([], core.downlink([], T0 + 9999)["packets"])  # выполненную не повторяем
         self.assertIn("команда 5 выполнена", lines[-1])
 
+    def test_state_report_shown_as_text(self):
+        # Отчёт листа: заряд 3700 мВ, работает 1 ч 2 мин 3 с, перезагрузок 1,
+        # доставлено 40, потеряно 2, в памяти 5, замер 10 с, отправка 120 с.
+        report = (bytes((1, 0)) + (3700).to_bytes(2, "little") + (3723).to_bytes(4, "little")
+                  + (1).to_bytes(2, "little") + (40).to_bytes(4, "little") + (2).to_bytes(4, "little")
+                  + (5).to_bytes(2, "little") + (10).to_bytes(4, "little") + (120).to_bytes(4, "little"))
+        self.assertEqual(ms.STATE_REPORT_SIZE, len(report))
+        r = ms.decode_state_report(report)
+        self.assertEqual(120, r["send_period"])
+        self.assertIsNone(ms.decode_state_report(report[:-1]))
+        self.assertIsNone(ms.decode_state_report(b"\x02" + report[1:]))
+        core, lines = quiet_server()
+        core.queue_command(1, "status", T0)
+        core.downlink([], T0)
+        core.uplink(uplink_body(result_packet(1, 21, 5, data=report)), T0 + 10)
+        text = "\n".join(lines)
+        self.assertIn("заряд 3700 мВ", text)
+        self.assertIn("работает 1 ч 2 мин 3 с", text)
+        self.assertIn("отправка раз в 120 с", text)
+        self.assertIn("заряд 3700 мВ", core.commands[5]["reply"])
+
     def test_rejected_by_gateway_and_device(self):
         core, _ = quiet_server()
         core.queue_command(1, "poll", T0)

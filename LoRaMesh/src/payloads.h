@@ -76,6 +76,12 @@ public:
     bool begin(const Header& h, const Ack& a);
     // Добавляет команду. false - не влезла; пакет при этом не портится.
     bool addCommand(const Command& c);
+    // Меняет отметки подтверждения (например, «есть ещё команды», когда
+    // уже ясно, что не всё влезло). false - не начато или отметки неверные.
+    bool setFlags(uint8_t flags);
+    // Наибольшая длина пакета (не больше kMaxPacket): команды сверх неё не
+    // добавляются. Узел так укладывает подтверждение в окно ожидания листа.
+    void setLimit(size_t maxLen) { limit_ = maxLen < kMaxPacket ? maxLen : kMaxPacket; }
 
     const uint8_t* data() const { return buf_; }
     size_t size() const { return len_; }
@@ -83,6 +89,7 @@ public:
 private:
     uint8_t buf_[kMaxPacket] = {};
     size_t len_ = 0;
+    size_t limit_ = kMaxPacket;
     bool started_ = false;
 };
 

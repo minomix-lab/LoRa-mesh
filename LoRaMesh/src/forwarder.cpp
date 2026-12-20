@@ -261,9 +261,15 @@ int Forwarder::freeSlot() const {
     return -1;
 }
 
-// Из пакетов, которым пора, выбрать: сначала чужие (их передать важнее,
-// чем свои повторы - В-06), среди равных - кому пора раньше.
+// Из пакетов, которым пора, выбрать: сначала свои подтверждения (лист
+// слушает ответ всего t_отв, а части ответа с командами идут одна за
+// другой), потом чужие (их передать важнее, чем свои повторы - В-06),
+// потом остальные свои; среди равных - кому пора раньше.
 int Forwarder::pick(uint32_t nowMs) const {
+    auto rank = [](const Entry& e) {
+        if (e.own && e.type == static_cast<uint8_t>(PacketType::Ack)) return 0;
+        return e.own ? 2 : 1;
+    };
     int best = -1;
     for (size_t i = 0; i < kQueueSize; ++i) {
         const Entry& e = queue_[i];
@@ -273,8 +279,8 @@ int Forwarder::pick(uint32_t nowMs) const {
             continue;
         }
         const Entry& b = queue_[best];
-        if (b.own != e.own) {
-            if (!e.own) best = static_cast<int>(i);
+        if (rank(e) != rank(b)) {
+            if (rank(e) < rank(b)) best = static_cast<int>(i);
         } else if (static_cast<int32_t>(e.dueMs - b.dueMs) < 0) {
             best = static_cast<int>(i);
         }

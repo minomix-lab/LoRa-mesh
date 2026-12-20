@@ -17,7 +17,13 @@ bool LoRaMesh::begin() {
     return true;
 }
 
-void LoRaMesh::loop() { node_.loop(); }
+void LoRaMesh::loop() {
+    node_.loop();
+    if (node_.rebootDue()) {  // команда 6: результат ушёл - перезагрузиться
+        delay(50);
+        ESP.restart();
+    }
+}
 
 // --- Лист со сном ---
 
@@ -45,6 +51,14 @@ SessionResult LoRaMeshLeaf::runSession() {
     if (!leaf_.startSession()) return leaf_.result();
     while (leaf_.loop() == SessionResult::Running) delay(1);
     if (leaf_.timeChanged()) espSetUnixTime(leaf_.nowSec());
+    if (leaf_.rebootRequested()) {
+        // Команда 6: результат отправлен - сохранить память во сне и
+        // перезагрузиться (память во сне это переживает, повтор команды
+        // не перезагрузит плату снова).
+        leaf_.end();
+        delay(50);
+        ESP.restart();
+    }
     return leaf_.result();
 }
 

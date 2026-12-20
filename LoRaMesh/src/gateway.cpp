@@ -51,6 +51,17 @@ Gateway::Gateway(const Config& cfg, IClock& clock, Node& node, IServerLink& link
 
 void Gateway::begin() {
     node_.setRole(Role::Gateway);
+    // Свои результаты команд узел шлюза отдаёт сюда: в эфир и на сервер.
+    node_.setOwnSink([](const uint8_t* d, size_t n, void* c) {
+        return static_cast<Gateway*>(c)->sendOwn(d, n);
+    }, this);
+    // Команда 6 шлюзу: перезагружаться, когда очередь на сервер пуста
+    // (результат команды дошёл до сервера) и сервер узнал, какие его
+    // пакеты ушли в эфир (отметки уходят со следующим опросом).
+    node_.setRebootGuard([](void* c) {
+        Gateway& g = *static_cast<Gateway*>(c);
+        return g.uplink().size() == 0 && g.uplink().statusCount() == 0;
+    }, this);
     polledOnce_ = false;
 }
 
@@ -162,6 +173,9 @@ void Gateway::poll(uint32_t now) {
         }
         // Очередь передач полна - ничего не сообщаем: сервер пришлёт снова.
         if (!node_.send(p.data, p.len)) continue;
+        // Свой пакет из эфира узел не услышит: команду себе или соседу-листу
+        // (ящик шлюза, схема «лист - шлюз») - отдать ему сразу.
+        node_.takeServerPacket(p.data, p.len);
         uplink_.addStatus(p.id, true);
         ++stats_.downlinkAir;
         notify(GatewayEvent::DownlinkToAir, p.id);

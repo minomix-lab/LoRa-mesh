@@ -109,6 +109,16 @@ struct Config {
     static constexpr size_t leafBufferSize = 64; // N_буф
 #endif
     static constexpr size_t mailboxSize = 8;     // N_ящ
+    // Сколько соседей-листов узел помнит для почтовых ящиков (в заметке
+    // отдельного имени нет). Самый давно не слышанный забывается первым.
+    static constexpr size_t mailboxLeaves = 16;
+#if defined(ESP8266)
+    // Сколько команд всего лежит во всех ящиках узла (у одного листа - не
+    // больше N_ящ). Команда занимает до 250 байт, поэтому место общее.
+    static constexpr size_t mailboxSlots = 8;
+#else
+    static constexpr size_t mailboxSlots = 32;
+#endif
     static constexpr size_t commandMemory = 8;   // N_ком
     static constexpr size_t rxQueueSize = 8;     // N_оч
     static constexpr size_t maxSensors = 16;     // N_дат
