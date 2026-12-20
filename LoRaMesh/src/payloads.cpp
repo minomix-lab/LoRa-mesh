@@ -104,9 +104,16 @@ bool AckWriter::begin(const Header& h, const Ack& a) {
 
 bool AckWriter::addCommand(const Command& c) {
     if (!started_) return false;
-    const size_t n = encodeCommandBody(c, buf_ + len_, sizeof buf_ - len_);
+    if (len_ >= limit_) return false;
+    const size_t n = encodeCommandBody(c, buf_ + len_, limit_ - len_);
     if (n == 0) return false;
     len_ += n;
+    return true;
+}
+
+bool AckWriter::setFlags(uint8_t flags) {
+    if (!started_ || (flags & ~ackflags::All) != 0) return false;
+    buf_[kHeaderSize + 6] = flags;
     return true;
 }
 
