@@ -365,6 +365,19 @@ class Commands(unittest.TestCase):
         out = core2.downlink([], T0 + 1801, gateway=1, restarted=True)["packets"]
         self.assertEqual([6], [p["id"] for p in out])
 
+    def test_restart_rehands_only_to_that_gateway(self):
+        # Проверка кода (R): команда, пропавшая в ящике перезапущенного шлюза 1,
+        # не уходит через шлюз 2 (он мог не знать лист и выбросить её, Н-12).
+        core, lines = quiet_server(retry=1800)
+        core.uplink(uplink_body(data_packet(50, 1, int(T0), 60, [(1, [2300])])), T0)
+        core.queue_command(50, "status", T0)
+        core.downlink([], T0, gateway=1)
+        core.downlink([], T0 + 30, gateway=1, restarted=True)
+        self.assertEqual([], core.downlink([], T0 + 40, gateway=2)["packets"])
+        core.uplink(uplink_body(data_packet(50, 2, int(T0) + 60, 60, [(1, [2300])])), T0 + 60)
+        self.assertEqual([5], [p["id"] for p in core.downlink([], T0 + 70, gateway=1)["packets"]])
+        self.assertNotIn("шлюз 2 перезапустился", "\n".join(lines))
+
     def test_restart_flag_in_query(self):
         core, lines = quiet_server(retry=1800)
         core.queue_command(1, "status", T0)
@@ -560,6 +573,32 @@ class FakePort:
 
 class OverUsb(unittest.TestCase):
     """Канал USB: строки @HELLO, @UP, @POLL - то же, что запросы по HTTP."""
+
+    def test_bad_line_does_not_stop_usb(self):
+        # Проверка кода (R): время из года 1 ронял поток USB (OverflowError).
+        core, lines = quiet_server()
+        body = {"gateway": 1, "packets": [{"received_at": "0001-01-01T00:00:00Z", "data": b64(EXAMPLE_48)}]}
+        stop = threading.Event()
+        port = FakePort([("@UP " + json.dumps(body) + "\n").encode(), b"@HELLO 1\n"], stop)
+        ms.pump_serial(core, port, stop, now=lambda: T0)
+        self.assertEqual(f"@OK 200 {int(T0)}\n@OK 200 {int(T0)}\n".encode(), port.written)
+        self.assertEqual(T0, ms.parse_time("9999-12-31T23:59:59Z", T0))
+        self.assertEqual(T0, ms.parse_time("1969-12-31T23:59:59Z", T0))
+        # Любая другая ошибка внутри - ответ @ERR, канал работает дальше.
+        orig = ms.handle_serial_line
+        ms.handle_serial_line = lambda *a: 1 / 0
+        try:
+            port = FakePort([b"@HELLO 1\n", b"@HELLO 1\n"], stop := threading.Event())
+            ms.pump_serial(core, port, stop, now=lambda: T0)
+        finally:
+            ms.handle_serial_line = orig
+        self.assertEqual(b"@ERR internal\n@ERR internal\n", port.written)
+
+    def test_option_ranges(self):
+        for lo, hi, bad in ((1, 65535, "0"), (1, 65535, "70000"), (0, 15, "16")):
+            with self.assertRaises(ms.argparse.ArgumentTypeError):
+                ms.int_in(lo, hi)(bad)
+        self.assertEqual(15, ms.int_in(0, 15)("15"))
 
     def test_hello_and_time(self):
         core, lines = quiet_server()
