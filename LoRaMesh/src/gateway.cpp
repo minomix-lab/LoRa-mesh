@@ -175,6 +175,21 @@ void Gateway::loop() {
     if (timeSet_ && (beaconDue_ || now - lastBeaconMs_ >= cfg_.beaconPeriodMs)) sendBeacon();
 
     if (!link_.connected()) return;
+    // Разговор с сервером ждёт ответа до нескольких секунд, а радио в это
+    // время не передаёт. Если в очереди ждёт подтверждение листу, сначала
+    // передать его: лист слушает ответ всего t_отв (проверка 5а, 20.12:
+    // подтверждение уходило после ответа сервера, лист его уже не ждал и
+    // присылал те же замеры снова).
+    if (node_.forwarder().hasOwn(PacketType::Ack)) {
+        if (!deferring_) {
+            deferring_ = true;
+            deferSinceMs_ = now;
+            ++stats_.deferred;
+        }
+        if (now - deferSinceMs_ < kMaxDeferMs) return;
+    } else {
+        deferring_ = false;
+    }
     if (uplink_.readyToSend(now)) sendUplink(now);
     if (!polledOnce_ || now - lastPollMs_ >= cfg_.pollPeriodMs) poll(clock_.nowMs());
 }

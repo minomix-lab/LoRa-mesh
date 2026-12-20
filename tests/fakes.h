@@ -67,6 +67,7 @@ public:
     static uint32_t airTimeMs(size_t len) { return 30 + static_cast<uint32_t>(len) * 16 / 10; }
 
     void attach(int id, FakeRadio* r) { radios_[id] = r; }
+    FakeTime& time() { return t_; }
 
     int transmit(int from, const uint8_t* data, size_t len);
     bool busyFor(int node) const;
@@ -111,7 +112,11 @@ public:
             --failSends;
             return -1;
         }
-        return m_.transmit(id_, data, len);
+        const int rc = m_.transmit(id_, data, len);
+        // Настоящее радио иногда возвращается из send много позже конца
+        // передачи (проверка 5а: до 1 с после пробуждения радио).
+        m_.time().ms += sendBlockMs;
+        return rc;
     }
     int channelBusy() override {
         ++cadChecks;
@@ -149,6 +154,7 @@ public:
 
     int forceBusy = 0;   // столько раз подряд сказать «канал занят»
     int failSends = 0;   // столько раз подряд вернуть ошибку передачи
+    uint32_t sendBlockMs = 0;  // на столько send задерживает возврат
     uint32_t sent = 0;
     uint32_t received = 0;
     uint32_t cadChecks = 0;

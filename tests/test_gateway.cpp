@@ -26,12 +26,19 @@ public:
 
     int posts = 0;
     int gets = 0;
+    // Медленный сервер: каждый запрос двигает время (радио в это время молчит).
+    FakeTime* time = nullptr;
+    uint32_t delayMs = 0;
+    const Forwarder* fwd = nullptr;  // чья очередь смотреть при запросе
+    int postsWithAckPending = 0;     // запросов, когда подтверждение ещё ждало
     char lastPost[Uplink::kJsonSize] = {};
     char lastQuery[256] = {};
 
     bool connected() override { return online; }
     int postUplink(const char* json, size_t len) override {
         ++posts;
+        if (fwd != nullptr && fwd->hasOwn(PacketType::Ack)) ++postsWithAckPending;
+        if (time != nullptr) time->ms += delayMs;
         if (len >= sizeof(lastPost)) len = sizeof(lastPost) - 1;
         memcpy(lastPost, json, len);
         lastPost[len] = 0;
@@ -39,6 +46,7 @@ public:
     }
     int getDownlink(const char* path, char* out, size_t cap, size_t& outLen) override {
         ++gets;
+        if (time != nullptr) time->ms += delayMs;
         snprintf(lastQuery, sizeof(lastQuery), "%s", path);
         outLen = strlen(downlinkBody);
         if (outLen >= cap) outLen = cap - 1;
@@ -120,6 +128,19 @@ struct Bench {
     }
 };
 
+// Пакет замеров листа с отметкой «нужно подтверждение».
+size_t leafPacket(Node& n, uint8_t* buf) {
+    n.setRole(Role::Leaf);
+    Header h = n.newHeader(PacketType::Data);
+    h.flags |= flags::NeedAck;
+    DataPacketWriter w;
+    const int32_t v[1] = {2300};
+    w.begin(h, 255, 0, 60, 1);
+    w.addSensor(1, 2, v);
+    memcpy(buf, w.data(), w.size());
+    return w.size();
+}
+
 // Команда от сервера в base64 - как её прислала бы заглушка.
 void commandJson(char* out, size_t cap, int32_t id, uint16_t target) {
     Header h;
@@ -156,6 +177,52 @@ void test_packet_reaches_server() {
     TEST_ASSERT_TRUE(strstr(b.server.lastPost, "\"rssi\":-50") != nullptr);
     // Времени нет - received_at пустое.
     TEST_ASSERT_TRUE(strstr(b.server.lastPost, "\"received_at\":null") != nullptr);
+}
+
+// Проверка 5а (20.12): сервер отвечает секунду, а лист ждёт подтверждения
+// всего t_отв. Шлюз сначала передаёт подтверждение листу, потом идёт к
+// серверу; подтверждение доходит до листа быстрее t_отв.
+void test_ack_before_slow_server() {
+    Bench b;
+    b.run(100);  // первый опрос сервера позади
+    b.server.time = &b.t;
+    b.server.delayMs = 1000;
+    b.server.fwd = &b.gwNode->forwarder();
+    uint8_t buf[kMaxPacket];
+    const size_t len = leafPacket(*b.node0, buf);
+    b.node0->send(buf, len);
+    for (int k = 0; k < 5000 && b.server.posts == 0; ++k) b.run(1);
+    TEST_ASSERT_EQUAL(1, b.server.posts);
+    TEST_ASSERT_EQUAL(0, b.server.postsWithAckPending);
+    TEST_ASSERT_TRUE(b.gw->stats().deferred >= 1);
+    TEST_ASSERT_EQUAL(1, b.gwNode->stats().leafAcks);
+    TEST_ASSERT_TRUE(b.gwNode->forwardStats().ownSent >= 1);
+}
+
+// Подтверждения листам идут одно за другим - сервер всё равно не ждёт
+// дольше kMaxDeferMs.
+void test_defer_has_limit() {
+    Bench b;
+    b.run(100);
+    b.server.fwd = &b.gwNode->forwarder();
+    b.server.online = false;
+    b.sensorSends();
+    b.run(3000);  // пакет в очереди на сервер
+    // В очереди передач «вечное» подтверждение: эфир занят, передать нельзя.
+    Header ah;
+    ah.type = PacketType::Ack;
+    ah.device = 9;
+    ah.seq = 1;
+    ah.hops = 0;
+    Ack a;
+    AckWriter w;
+    TEST_ASSERT_TRUE(w.begin(ah, a));
+    b.gwNode->forwarder().sendOwn(w.data(), w.size(), 100000);
+    b.server.online = true;
+    b.run(Gateway::kMaxDeferMs - 100);
+    TEST_ASSERT_EQUAL(0, b.server.posts);
+    b.run(200);
+    TEST_ASSERT_EQUAL(1, b.server.posts);
 }
 
 // В-11: тот же пакет, услышанный снова, второй раз на сервер не идёт.
@@ -291,6 +358,8 @@ void test_http_date() {
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_packet_reaches_server);
+    RUN_TEST(test_ack_before_slow_server);
+    RUN_TEST(test_defer_has_limit);
     RUN_TEST(test_repeat_not_sent_twice);
     RUN_TEST(test_offline_then_online);
     RUN_TEST(test_retry_and_reject);

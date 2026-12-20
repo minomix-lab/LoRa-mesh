@@ -235,6 +235,20 @@ void test_lost_ack_retry_same_seq() {
     TEST_ASSERT_EQUAL(1, b.node->forwardStats().forwarded);
 }
 
+// Радио вернулось из send на секунду позже конца передачи (проверка 5а,
+// 20.12): t_отв считается от возврата, ответ соседа не теряется, лист
+// не повторяет пакет.
+void test_slow_send_waits_full_ack_time() {
+    Bench b;
+    b.leafRadio.sendBlockMs = 1000;
+    b.wake();
+    b.measure(2);
+    TEST_ASSERT_TRUE(b.session() == SessionResult::Delivered);
+    TEST_ASSERT_EQUAL(1, b.leaf->stats().transmissions);
+    TEST_ASSERT_EQUAL(0, b.leaf->stats().retries);
+    TEST_ASSERT_EQUAL(0, b.leaf->state().count());
+}
+
 // Канал занят N_CAD раз подряд - передача отложена, замеры целы (В-05).
 void test_channel_busy_gives_up() {
     Bench b;
@@ -576,6 +590,7 @@ int main() {
     RUN_TEST(test_no_gateway_keeps_measurements);
     RUN_TEST(test_no_answer_retries);
     RUN_TEST(test_lost_ack_retry_same_seq);
+    RUN_TEST(test_slow_send_waits_full_ack_time);
     RUN_TEST(test_channel_busy_gives_up);
     RUN_TEST(test_split_into_packets);
     RUN_TEST(test_battery);

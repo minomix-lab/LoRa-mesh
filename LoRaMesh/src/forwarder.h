@@ -96,6 +96,9 @@ public:
     bool loop();
 
     size_t queued() const;
+    // Ждёт ли в очереди свой пакет такого вида (например, подтверждение
+    // листу). Шлюз по нему откладывает долгий разговор с сервером.
+    bool hasOwn(PacketType type) const;
     const Stats& stats() const { return stats_; }
     Airtime& airtime() { return airtime_; }
     DedupTable& dedup() { return dedup_; }

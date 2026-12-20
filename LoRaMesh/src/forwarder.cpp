@@ -247,6 +247,13 @@ size_t Forwarder::queued() const {
     return n;
 }
 
+bool Forwarder::hasOwn(PacketType type) const {
+    for (const Entry& e : queue_) {
+        if (e.used && e.own && e.type == static_cast<uint8_t>(type)) return true;
+    }
+    return false;
+}
+
 int Forwarder::freeSlot() const {
     for (size_t i = 0; i < kQueueSize; ++i) {
         if (!queue_[i].used) return static_cast<int>(i);
