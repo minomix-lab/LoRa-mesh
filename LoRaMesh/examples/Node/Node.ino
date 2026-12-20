@@ -8,9 +8,16 @@
 //   повтор 1:17, не передаю
 // и раз в 30 секунд - счётчики.
 // Кнопка BOOT - отправить свой тестовый пакет замеров.
+//
+// Экран (раз в секунду): номер узла, сколько работает, принято, передано
+// дальше, своих пакетов, повторов, последний пакет и сила его сигнала,
+// доля эфира за час. Нет экрана - всё работает, просто без картинки.
+// Светодиод: короткая вспышка - принят пакет; две вспышки - узел сам
+// передал пакет в эфир (дальше или свой).
 // Не держите BOOT при включении: плата уйдёт в режим загрузки прошивки.
 
 #include <LoRaMesh.h>
+#include <status_screen.h>
 
 #if defined(ARDUINO_LILYGO_T3S3_SX1262) && !ARDUINO_USB_CDC_ON_BOOT
 #error "Включите Инструменты - USB CDC On Boot - Enabled"
@@ -34,16 +41,18 @@ Config makeConfig() {
 }
 
 LoRaMesh mesh(makeConfig());
+StatusScreen screen;
+StatusLed led(kPinsT3S3.led);
 
 bool lastButton = HIGH;
 uint32_t lastStatsMs = 0;
 int16_t testValue = 0;
-
-void blink() {
-    digitalWrite(kPinsT3S3.led, HIGH);
-    delay(20);
-    digitalWrite(kPinsT3S3.led, LOW);
-}
+uint32_t lastScreenMs = 0;
+// Последний принятый пакет - для экрана.
+bool haveLast = false;
+uint16_t lastDevice = 0, lastSeq = 0;
+int16_t lastRssi = 0;
+float lastSnr = 0;
 
 // Пакет принят радио.
 void onPacket(const ReceivedPacket& p, void*) {
@@ -70,7 +79,14 @@ void onPacket(const ReceivedPacket& p, void*) {
             Serial.printf("странный пакет длиной %u, выброшен\n", (unsigned)p.len);
             break;
     }
-    blink();
+    if (p.result != RxResult::Malformed && p.result != RxResult::Foreign) {
+        haveLast = true;
+        lastDevice = h.device;
+        lastSeq = h.seq;
+    }
+    lastRssi = p.rssi;
+    lastSnr = mesh.stats().lastSnr;
+    led.blink(1);  // экран здесь не трогаем: он обновится в loop()
 }
 
 // События затопления.
@@ -78,9 +94,11 @@ void onForward(ForwardEvent e, const Header& h, void*) {
     switch (e) {
         case ForwardEvent::Forwarded:
             Serial.printf("передал дальше %u:%u (осталось прыжков %u)\n", h.device, h.seq, h.hops);
+            led.blink(2);
             break;
         case ForwardEvent::OwnSent:
             Serial.printf("отправил свой пакет %u:%u\n", h.device, h.seq);
+            led.blink(2);
             break;
         case ForwardEvent::Cancelled:
             Serial.printf("соседи уже передали %u:%u, отменяю свою передачу\n", h.device, h.seq);
@@ -139,19 +157,53 @@ void printStats() {
         (unsigned long)mesh.node().forwarder().airtime().budget());
 }
 
+// Экран: 8 строк по 21 знаку. Вызывается не чаще раза в секунду и не
+// из приёма пакета - чтобы не задерживать радио.
+void drawScreen() {
+    const Node::Stats& s = mesh.stats();
+    const Forwarder::Stats& f = mesh.forwardStats();
+    const uint32_t up = millis() / 1000;
+    const uint32_t used = mesh.node().forwarder().airtime().used(millis());
+    const uint32_t budget = mesh.node().forwarder().airtime().budget();
+    const uint32_t permille = budget ? used * 1000 / budget : 0;  // доля бюджета, в десятых процента
+    screen.clear();
+    screen.line(0, "Узел %u  %d дБм", DEVICE_ID, mesh.config().txPowerDbm);
+    screen.line(1, "работает %lu:%02lu:%02lu", (unsigned long)(up / 3600),
+                (unsigned long)(up / 60 % 60), (unsigned long)(up % 60));
+    screen.line(2, "принято    %lu", (unsigned long)s.radioPackets);
+    screen.line(3, "передал    %lu", (unsigned long)f.forwarded);
+    screen.line(4, "своих %lu повтор %lu", (unsigned long)f.ownSent, (unsigned long)f.duplicates);
+    if (haveLast) screen.line(5, "последний %u:%u", lastDevice, lastSeq);
+    else screen.line(5, "пакетов ещё не было");
+    if (s.radioPackets > 0) screen.line(6, "RSSI %d SNR %.1f", lastRssi, lastSnr);
+    screen.line(7, "эфир %lu.%lu%% бюджета", (unsigned long)(permille / 10),
+                (unsigned long)(permille % 10));
+    screen.show();
+}
+
 void setup() {
     Serial.begin(115200);
     while (!Serial && millis() < 3000) {
     }
     pinMode(kPinsT3S3.button, INPUT_PULLUP);
-    pinMode(kPinsT3S3.led, OUTPUT);
+    led.begin();
 
     Serial.println();
     Serial.printf("Node: сетевой узел %u\n", DEVICE_ID);
+    if (screen.begin()) {
+        screen.line(0, "Узел %u", DEVICE_ID);
+        screen.line(1, "запускаю радио...");
+        screen.show();
+    } else {
+        Serial.println("Экрана нет - работаю без него.");
+    }
     if (!mesh.begin()) {
         Serial.printf("ОШИБКА: радио не отвечает, код %d\n", mesh.radioError());
+        screen.line(1, "ОШИБКА: радио");
+        screen.line(2, "не отвечает, код %d", mesh.radioError());
+        screen.show();
         while (true) {
-            blink();
+            led.blinkNow(1, 20);
             delay(200);
         }
     }
@@ -167,6 +219,12 @@ void setup() {
 
 void loop() {
     mesh.loop();
+    led.loop();
+
+    if (millis() - lastScreenMs >= 1000) {
+        lastScreenMs = millis();
+        drawScreen();
+    }
 
     const bool button = digitalRead(kPinsT3S3.button);
     if (lastButton == HIGH && button == LOW) {

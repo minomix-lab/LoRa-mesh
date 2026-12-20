@@ -12,8 +12,16 @@
 // Монитор порта - 115200. Шлюз печатает события: принят пакет, отправлено
 // на сервер, команда с сервера ушла в эфир, маяк времени.
 // Кнопка BOOT - отправить свой тестовый пакет замеров (он тоже уйдёт на сервер).
+//
+// Экран (раз в секунду): дорога до сервера (Wi-Fi или USB) и есть ли связь,
+// очередь на сервер, сколько пачек ушло и сколько не вышло, команды с
+// сервера, принято и передано дальше, последний пакет и его RSSI, время.
+// Нет экрана - всё работает, просто без картинки.
+// Светодиод: короткая вспышка - принят пакет; две вспышки - шлюз сам
+// передал пакет в эфир (дальше, свой, команду с сервера, маяк).
 
 #include <LoRaMesh.h>
+#include <status_screen.h>
 
 #if defined(ARDUINO_LILYGO_T3S3_SX1262) && !ARDUINO_USB_CDC_ON_BOOT
 #error "Включите Инструменты - USB CDC On Boot - Enabled"
@@ -53,17 +61,19 @@ SerialLink usbLink(Serial);
 AutoLink serverLink(wifiLink, usbLink, cfg);
 Gateway gateway(cfg, gwClock, mesh.node(), serverLink, uplink, parser);
 
+StatusScreen screen;
+StatusLed led(kPinsT3S3.led);
+
 bool lastButton = HIGH;
 uint32_t lastStatsMs = 0;
 int16_t testValue = 0;
 const char* lastChannel = "";
 bool lastConnected = false;
-
-void blink() {
-    digitalWrite(kPinsT3S3.led, HIGH);
-    delay(20);
-    digitalWrite(kPinsT3S3.led, LOW);
-}
+uint32_t lastScreenMs = 0;
+// Последний принятый пакет - для экрана.
+bool haveLast = false;
+uint16_t lastDevice = 0, lastSeq = 0;
+int16_t lastRssi = 0;
 
 void onPacket(const ReceivedPacket& p, void*) {
     const Header& h = p.header;
@@ -85,17 +95,25 @@ void onPacket(const ReceivedPacket& p, void*) {
             break;
     }
     gateway.onReceived(p);
-    blink();
+    if (p.result != RxResult::Malformed && p.result != RxResult::Foreign) {
+        haveLast = true;
+        lastDevice = h.device;
+        lastSeq = h.seq;
+        lastRssi = p.rssi;
+    }
+    led.blink(1);  // экран здесь не трогаем: он обновится в loop()
 }
 
 void onForward(ForwardEvent e, const Header& h, void*) {
     switch (e) {
         case ForwardEvent::Forwarded:
             Serial.printf("передал дальше %u:%u (осталось прыжков %u)\n", h.device, h.seq, h.hops);
+            led.blink(2);
             break;
         case ForwardEvent::OwnSent:
             Serial.printf("передал в эфир %u:%u (вид %u)\n", h.device, h.seq,
                           static_cast<unsigned>(h.type));
+            led.blink(2);
             break;
         case ForwardEvent::ChannelBusy:
             Serial.println("канал занят, подожду");
@@ -166,19 +184,56 @@ void printStats() {
         (unsigned long)mesh.stats().radioPackets, (unsigned long)mesh.forwardStats().forwarded);
 }
 
+// Экран: 8 строк по 21 знаку. Вызывается не чаще раза в секунду и не
+// из приёма пакета - чтобы не задерживать радио.
+void drawScreen() {
+    const Gateway::Stats& g = gateway.stats();
+    const uint32_t up = millis() / 1000;
+    screen.clear();
+    screen.line(0, "Шлюз %u  %s", DEVICE_ID, lastChannel);
+    screen.line(1, "сервер: %s", lastConnected ? "на связи" : "нет связи");
+    screen.line(2, "очередь %u ушло %lu", (unsigned)uplink.size(), (unsigned long)g.uplinkOk);
+    screen.line(3, "неудач %lu команд %lu", (unsigned long)g.uplinkFail,
+                (unsigned long)g.downlinkAir);
+    screen.line(4, "принято %lu дальше %lu", (unsigned long)mesh.stats().radioPackets,
+                (unsigned long)mesh.forwardStats().forwarded);
+    if (haveLast) screen.line(5, "%u:%u RSSI %d", lastDevice, lastSeq, lastRssi);
+    else screen.line(5, "пакетов ещё не было");
+    if (gateway.hasTime()) {
+        const uint32_t day = gateway.unixTime() % 86400;  // время UTC
+        screen.line(6, "время %02lu:%02lu:%02lu UTC", (unsigned long)(day / 3600),
+                    (unsigned long)(day / 60 % 60), (unsigned long)(day % 60));
+    } else {
+        screen.line(6, "время: ещё не знаю");
+    }
+    screen.line(7, "работает %lu:%02lu:%02lu", (unsigned long)(up / 3600),
+                (unsigned long)(up / 60 % 60), (unsigned long)(up % 60));
+    screen.show();
+}
+
 void setup() {
     Serial.begin(115200);
     while (!Serial && millis() < 3000) {
     }
     pinMode(kPinsT3S3.button, INPUT_PULLUP);
-    pinMode(kPinsT3S3.led, OUTPUT);
+    led.begin();
 
     Serial.println();
     Serial.printf("Gateway: шлюз %u\n", DEVICE_ID);
+    if (screen.begin()) {
+        screen.line(0, "Шлюз %u", DEVICE_ID);
+        screen.line(1, "запускаю радио...");
+        screen.show();
+    } else {
+        Serial.println("Экрана нет - работаю без него.");
+    }
     if (!mesh.begin()) {
         Serial.printf("ОШИБКА: радио не отвечает, код %d\n", mesh.radioError());
+        screen.line(1, "ОШИБКА: радио");
+        screen.line(2, "не отвечает, код %d", mesh.radioError());
+        screen.show();
         while (true) {
-            blink();
+            led.blinkNow(1, 20);
             delay(200);
         }
     }
@@ -199,6 +254,7 @@ void setup() {
 
 void loop() {
     mesh.loop();
+    led.loop();
 
     // Точное время из интернета, как только пришло (Т-01).
     if (!gateway.hasTime()) {
@@ -214,6 +270,11 @@ void loop() {
         lastChannel = ch;
         lastConnected = up;
         Serial.printf("дорога до сервера: %s, %s\n", ch, up ? "есть" : "нет");
+    }
+
+    if (millis() - lastScreenMs >= 1000) {
+        lastScreenMs = millis();
+        drawScreen();
     }
 
     const bool button = digitalRead(kPinsT3S3.button);
