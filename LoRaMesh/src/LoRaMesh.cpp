@@ -2,6 +2,10 @@
 
 #include "LoRaMesh.h"
 
+#ifndef RTC_DATA_ATTR
+#define RTC_DATA_ATTR  // не ESP32: обычная память
+#endif
+
 namespace loramesh {
 
 LoRaMesh::LoRaMesh(const Config& cfg, const BoardPins& pins)
@@ -14,6 +18,49 @@ bool LoRaMesh::begin() {
 }
 
 void LoRaMesh::loop() { node_.loop(); }
+
+// --- Лист со сном ---
+
+namespace {
+RTC_DATA_ATTR uint32_t gWakeCount = 0;  // переживает глубокий сон
+}  // namespace
+
+LoRaMeshLeaf::LoRaMeshLeaf(const Config& cfg, const BoardPins& pins)
+    : cfg_(cfg), pins_(pins), radio_(pins, cfg_), leaf_(cfg_, clock_, radio_, storage_) {}
+
+uint32_t LoRaMeshLeaf::wakeCount() const { return gWakeCount; }
+
+LeafState::LoadResult LoRaMeshLeaf::begin() {
+    reason_ = fakeWoke_ ? ResetReason::DeepSleep : espResetReason();
+    if (reason_ != ResetReason::DeepSleep) gWakeCount = 0;
+    ++gWakeCount;
+    espReleaseHold(pins_.cs);
+    espStartSleepWarning(cfg_.sleepWarnMs);  // П-05
+    bool exact = false;
+    const uint32_t now = espUnixTime(exact);
+    return leaf_.begin(now, exact, reason_);
+}
+
+SessionResult LoRaMeshLeaf::runSession() {
+    if (!leaf_.startSession()) return leaf_.result();
+    while (leaf_.loop() == SessionResult::Running) delay(1);
+    if (leaf_.timeChanged()) espSetUnixTime(leaf_.nowSec());
+    return leaf_.result();
+}
+
+void LoRaMeshLeaf::sleepUntilNext() {
+    lastSleepMs_ = leaf_.sleepMs();
+    leaf_.end();
+    // Радио после включения питания не спит само: если в это пробуждение
+    // оно не включалось, включить и сразу усыпить (кроме просадки - П-06).
+    if (reason_ != ResetReason::DeepSleep && reason_ != ResetReason::Brownout &&
+        leaf_.stats().sessions == 0 && radio_.begin())
+        radio_.sleep();
+    if (realSleep_) espDeepSleep(lastSleepMs_, pins_.cs);
+    espCancelSleepWarning();
+    fakeWoke_ = true;
+    delay(lastSleepMs_);
+}
 
 }  // namespace loramesh
 

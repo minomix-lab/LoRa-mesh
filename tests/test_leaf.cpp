@@ -97,7 +97,7 @@ struct Bench {
         ++t.ms;
         medium.tick();
         node->loop();
-        if (leaf->running()) leaf->loop();
+        if (leaf != nullptr && leaf->running()) leaf->loop();
     }
     void run(uint32_t ms) {
         for (uint32_t k = 0; k < ms; ++k) step();
@@ -427,6 +427,148 @@ void test_foreign_ack_ignored() {
     TEST_ASSERT_TRUE(b.leaf->result() == SessionResult::Delivered);
 }
 
+// Расписание замеров (C3): ровная сетка с шагом T_зам, опоздание
+// пробуждения не копится, ранний на 1 с - уже пора, пропуск периода -
+// сетка заново, часы ушли назад - пора сразу.
+void test_measure_schedule_grid() {
+    Config c;
+    c.measurePeriodMs = 60000;
+    Bench b(c);
+    b.wake(1000, true);
+    TEST_ASSERT_TRUE(b.leaf->measureDue());  // ещё не мерил
+    b.measure(1);
+    TEST_ASSERT_EQUAL(1060, b.leaf->nextMeasureSec());
+    TEST_ASSERT_FALSE(b.leaf->measureDue());
+    b.t.ms += 58000;  // 1058
+    TEST_ASSERT_FALSE(b.leaf->measureDue());
+    b.t.ms += 1000;  // 1059: проснулся на секунду раньше - уже пора
+    TEST_ASSERT_TRUE(b.leaf->measureDue());
+    b.measure(1);
+    TEST_ASSERT_EQUAL(1120, b.leaf->nextMeasureSec());
+    b.t.ms += 64000;  // 1123: опоздал на 3 с - сетка та же
+    TEST_ASSERT_TRUE(b.leaf->measureDue());
+    b.measure(1);
+    TEST_ASSERT_EQUAL(1180, b.leaf->nextMeasureSec());
+    b.t.ms += 150000;  // 1273: пропущен целый период - сетка от сейчас
+    b.measure(1);
+    TEST_ASSERT_EQUAL(1333, b.leaf->nextMeasureSec());
+
+    // После «сна» расписание на месте.
+    b.leaf->end();
+    Leaf again(b.leafCfg, b.leafClock, b.leafRadio, b.storage);
+    again.begin(1300, true, ResetReason::DeepSleep);
+    TEST_ASSERT_EQUAL(1333, again.nextMeasureSec());
+    TEST_ASSERT_FALSE(again.measureDue());
+    // Часы ушли назад больше чем на период - мерить сразу.
+    Leaf back(b.leafCfg, b.leafClock, b.leafRadio, b.storage);
+    back.begin(100, false, ResetReason::DeepSleep);
+    TEST_ASSERT_TRUE(back.measureDue());
+}
+
+// Когда просыпаться: к замеру или раньше, если раньше пора отправлять;
+// сон в миллисекундах учитывает уже прошедшую долю секунды.
+void test_next_wake() {
+    Config c;
+    c.measurePeriodMs = 600000;  // замер раз в 10 мин
+    c.sendPeriodMs = 60000;      // отправка раз в минуту
+    Bench b(c, true, false);     // у соседа нет времени: часы не прыгают
+    b.wake(1000, true);
+    TEST_ASSERT_EQUAL(1001, b.leaf->nextWakeSec());  // ещё не мерил: как можно скорее
+    b.measure(1);
+    TEST_ASSERT_TRUE(b.session() == SessionResult::Delivered);
+    // Буфер пуст: отправлять нечего - спать до замера.
+    TEST_ASSERT_EQUAL(1600, b.leaf->nextWakeSec());
+    const uint32_t now = b.leaf->nowSec();
+    TEST_ASSERT_TRUE(b.leaf->sleepMs() <= (1600 - now) * 1000);
+    TEST_ASSERT_TRUE(b.leaf->sleepMs() > (1600 - now - 1) * 1000);
+
+    // Замер остался неотправленным: проснуться к отправке, она раньше замера.
+    b.medium.cut(1, 0);
+    b.t.ms += (1600 - now) * 1000;
+    b.measure(1);
+    TEST_ASSERT_TRUE(b.session() == SessionResult::NoAck);
+    const uint32_t send = b.leaf->nextSendSec();
+    TEST_ASSERT_TRUE(send < b.leaf->nextMeasureSec());
+    TEST_ASSERT_EQUAL(send, b.leaf->nextWakeSec());
+    TEST_ASSERT_TRUE(b.leaf->sleepMs() >= 1000);
+}
+
+// Часы подвели по подтверждению: расписание замеров переехало на новые
+// часы вместе с ними (иначе лист проспал бы годы или мерил без остановки).
+void test_time_set_moves_schedule() {
+    Config c;
+    c.measurePeriodMs = 60000;
+    Bench b(c);
+    b.wake(1000, false);
+    b.measure(1);
+    TEST_ASSERT_EQUAL(1060, b.leaf->nextMeasureSec());
+    TEST_ASSERT_TRUE(b.session() == SessionResult::Delivered);
+    TEST_ASSERT_TRUE(b.leaf->timeExact());
+    const uint32_t left = b.leaf->nextMeasureSec() - b.leaf->nowSec();
+    TEST_ASSERT_TRUE(left >= 55 && left <= 60);
+    TEST_ASSERT_TRUE(b.leaf->nextMeasureSec() > kUnix);
+}
+
+// Как пример Leaf на плате: просыпаться по sleepMs(), каждый раз новый
+// объект (как после глубокого сна), часы платы ставить после сеанса.
+// T_зам = 10 с, T_отпр = 60 с, 10 минут: все замеры дошли ровно один раз,
+// время в пакетах точное и с шагом 10 с, лист не просыпался зря.
+void test_sleep_cycle_like_example() {
+    Config c;
+    c.measurePeriodMs = 10000;
+    c.sendPeriodMs = 60000;
+    Bench b(c);
+    delete b.leaf;
+    b.leaf = nullptr;
+
+    uint32_t rtcSec = 500, rtcMs = 0;  // часы платы, идут во сне
+    bool rtcExact = false;
+    int measured = 0, wakes = 0, sessions = 0;
+    const uint32_t endMs = 10 * 60000;
+    while (b.t.ms < endMs) {
+        ++wakes;
+        b.leaf = new Leaf(b.leafCfg, b.leafClock, b.leafRadio, b.storage);
+        const uint32_t now = rtcSec + (b.t.ms - rtcMs) / 1000;
+        b.wake(now, rtcExact, wakes == 1 ? ResetReason::PowerOn : ResetReason::DeepSleep);
+        bool didSomething = false;
+        if (b.leaf->measureDue()) {
+            const int32_t v[2] = {2000 + measured, 5000};
+            b.leaf->addMeasurement(v);
+            ++measured;
+            didSomething = true;
+        }
+        if (b.leaf->sendDue()) {
+            ++sessions;
+            b.session();
+            didSomething = true;
+        }
+        TEST_ASSERT_TRUE(didSomething);
+        if (b.leaf->timeChanged()) {
+            rtcSec = b.leaf->nowSec();
+            rtcMs = b.t.ms;
+            rtcExact = true;
+        }
+        const uint32_t sleep = b.leaf->sleepMs();
+        // До 11 с: проснулся на секунду раньше сетки - следующий замер через 11 с.
+        TEST_ASSERT_TRUE(sleep >= 1000 && sleep <= 11000);
+        b.leaf->end();
+        delete b.leaf;
+        b.leaf = nullptr;
+        b.run(sleep);
+    }
+    TEST_ASSERT_TRUE(rtcExact);
+    TEST_ASSERT_TRUE(measured >= 59 && measured <= 61);
+    TEST_ASSERT_TRUE(sessions >= 10 && sessions <= 12);
+    TEST_ASSERT_EQUAL(0, b.heard.duplicates);
+    // Дошло всё, кроме замеров после последней отправки (меньше минуты).
+    TEST_ASSERT_TRUE(b.heard.samples <= measured && b.heard.samples >= measured - 7);
+    // Последний пакет: точное время, шаг 10 с.
+    Header h;
+    TEST_ASSERT_TRUE(decodeHeader(b.heard.last, b.heard.lastLen, h));
+    TEST_ASSERT_TRUE((h.flags & flags::TimeExact) != 0);
+    TEST_ASSERT_EQUAL(1, b.heard.last[kHeaderSize + 5]);  // шаг 1 × 10 с
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_no_value_encoding);
@@ -440,5 +582,9 @@ int main() {
     RUN_TEST(test_next_send_time);
     RUN_TEST(test_survives_sleep);
     RUN_TEST(test_foreign_ack_ignored);
+    RUN_TEST(test_measure_schedule_grid);
+    RUN_TEST(test_next_wake);
+    RUN_TEST(test_time_set_moves_schedule);
+    RUN_TEST(test_sleep_cycle_like_example);
     return UNITY_END();
 }

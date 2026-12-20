@@ -18,6 +18,7 @@
 #include "platform_esp.h"  // только на плате
 #include "radio_sx1262.h"  // только на плате
 #include "gateway_net.h"   // только на плате
+#include "leaf.h"
 #include "leaf_state.h"
 #include "uplink.h"
 
@@ -64,6 +65,74 @@ private:
     RadioSx1262 radio_;
     EspClock clock_;
     Node node_;
+};
+
+// Лист со сном - всё, что нужно скетчу листа (пример Leaf):
+//
+//   LoRaMeshLeaf leaf(cfg);
+//   void loop() {                       // одно пробуждение
+//       leaf.begin();
+//       leaf.setSensors(codes, widths, 2);
+//       if (leaf.measureDue()) leaf.addMeasurement(values, present);
+//       if (leaf.sendDue()) leaf.runSession();
+//       leaf.sleepUntilNext();          // при настоящем сне не возвращается
+//   }
+//
+// Настоящий глубокий сон отключает USB, и монитор порта теряет плату на
+// время сна. Поэтому есть режим «сон понарошку» (setRealSleep(false)):
+// плата не спит, а ждёт, всё остальное - как при настоящем сне (память
+// во сне, часы, расписание). Для проверки на столе - понарошку, для
+// работы от батареи и замера тока - настоящий.
+class LoRaMeshLeaf {
+public:
+    explicit LoRaMeshLeaf(const Config& cfg, const BoardPins& pins = kPinsT3S3);
+
+    // Пробуждение: причина запуска, часы платы, память во сне, заряд.
+    // Запускает слежку «не уснул за t_пред» (П-05).
+    LeafState::LoadResult begin();
+
+    bool setSensors(const uint16_t* codes, const uint8_t* widths, uint8_t count) {
+        return leaf_.setSensors(codes, widths, count);
+    }
+    bool measureDue() { return leaf_.measureDue(); }
+    bool addMeasurement(const int32_t* values, uint16_t present = 0xFFFF) {
+        return leaf_.addMeasurement(values, present);
+    }
+    bool sendDue() { return leaf_.sendDue(); }
+    // Сеанс связи целиком; после него часы платы ставятся по сети.
+    SessionResult runSession();
+
+    // Сохранить память, усыпить радио и уснуть до следующего замера или
+    // отправки. Настоящий сон не возвращается (плата начнёт с setup);
+    // сон понарошку возвращается, когда пора просыпаться.
+    void sleepUntilNext();
+    void setRealSleep(bool real) { realSleep_ = real; }
+    bool realSleep() const { return realSleep_; }
+
+    // События листа (отправил, подтвердили, повтор...) - для печати.
+    void onEvent(Leaf::Listener fn, void* ctx = nullptr) { leaf_.setListener(fn, ctx); }
+
+    ResetReason resetReason() const { return reason_; }
+    uint32_t wakeCount() const;  // пробуждений с включения питания
+    uint32_t nowSec() { return leaf_.nowSec(); }
+    bool timeExact() const { return leaf_.timeExact(); }
+    uint32_t lastSleepMs() const { return lastSleepMs_; }
+    int radioError() const { return radio_.lastError(); }
+
+    Leaf& leaf() { return leaf_; }
+    const Config& config() const { return cfg_; }
+
+private:
+    Config cfg_;
+    const BoardPins& pins_;
+    RadioSx1262 radio_;
+    EspClock clock_;
+    RtcStorage storage_;
+    Leaf leaf_;
+    ResetReason reason_ = ResetReason::PowerOn;
+    bool realSleep_ = true;
+    bool fakeWoke_ = false;  // сон понарошку уже был: следующий begin - «после сна»
+    uint32_t lastSleepMs_ = 0;
 };
 
 }  // namespace loramesh
