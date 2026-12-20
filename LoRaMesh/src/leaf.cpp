@@ -47,6 +47,19 @@ LeafState::LoadResult Leaf::begin(uint32_t nowSec, bool timeExact, ResetReason r
     timeChanged_ = false;
     phase_ = Phase::Idle;
     result_ = SessionResult::NothingToSend;
+    if (exact_ && !validUnixTime(nowSec, cfg_.minValidYear)) {
+        exact_ = false;  // Т-05: часы сбиты (села батарейка микросхемы)
+        notify(LeafEvent::TimeInvalid, nowSec);
+    } else if (exact_ && source_ != TimeQuality::Rtc && state_.lastSyncSec() != 0) {
+        // Т-07: часы платы во сне уходят; давно без подводки - не доверять.
+        const uint32_t last = state_.lastSyncSec();
+        const uint32_t elapsed = nowSec > last ? nowSec - last : 0;
+        const uint32_t err = driftErrorSec(elapsed, cfg_.sleepClockDriftPpm);
+        if (err > cfg_.timeToleranceSec) {
+            exact_ = false;
+            notify(LeafEvent::TimeStale, err);
+        }
+    }
 
     batteryMv_ = cfg_.readBatteryMv != nullptr ? cfg_.readBatteryMv() : 0;
     if (reason == ResetReason::Brownout) {
@@ -333,7 +346,7 @@ bool Leaf::checkAck(const uint8_t* buf, size_t len) {
         return false;
     }
     ++stats_.acked;
-    if (a.unixTime != 0 && (a.flags & ackflags::TimeExact) != 0) applyTime(a.unixTime);
+    if (a.unixTime != 0 && (a.flags & ackflags::TimeExact) != 0) applyTime(a.unixTime, len);
 
     if ((a.flags & ackflags::PathToGateway) == 0 && cfg_.keepWithoutGateway) {
         notify(LeafEvent::NoGateway, seq_);  // В-12: оставить замеры у себя
@@ -347,34 +360,55 @@ bool Leaf::checkAck(const uint8_t* buf, size_t len) {
     return true;
 }
 
-// Подвести часы по подтверждению. Если до этого время было своё (не UNIX),
-// замеры, записанные по своим часам, переводятся на точное время, иначе
-// их время потеряет смысл. Тонкая подводка уже точных часов и пересчёт
-// при большом уходе (Т-06) - задача C4.
-void Leaf::applyTime(uint32_t unixSec) {
+// Подвести часы по подтверждению (время из сети).
+// - Время раньше Y_мин не принимается (Т-05).
+// - Микросхему часов подводим, только если разошлись больше Δt_доп (Т-04).
+// - Замеры по своим (неточным) часам переводятся на точное время.
+// - Подвели больше чем на t_зад (Т-06): точные замеры после прошлой
+//   подводки пересчитываются по прямой - часы уходили равномерно, ошибка
+//   росла от 0 в момент подводки до delta сейчас; расписание сдвигается.
+void Leaf::applyTime(uint32_t unixSec, size_t ackLen) {
+    if (!validUnixTime(unixSec, cfg_.minValidYear)) return;
+    // Отправитель записал целые секунды, пока шёл пакет - прошло ещё
+    // время передачи; в среднем доля секунды - половина.
+    unixSec += (radio_.airTimeMs(ackLen) + 500) / 1000;
     const uint32_t own = nowSec();
-    if (!exact_) {
-        const int64_t delta = static_cast<int64_t>(unixSec) - static_cast<int64_t>(own);
-        for (size_t i = 0; i < state_.count(); ++i) {
-            LeafMeasurement& m = state_.at(i);
-            if ((m.flags & LeafMeasurement::TimeExact) != 0) continue;
-            const int64_t t = static_cast<int64_t>(m.time) + delta;
-            m.time = t > 0 ? static_cast<uint32_t>(t) : 0;
+    const int64_t delta = static_cast<int64_t>(unixSec) - static_cast<int64_t>(own);
+    const int64_t absDelta = delta < 0 ? -delta : delta;
+    if (exact_ && source_ == TimeQuality::Rtc && absDelta <= static_cast<int64_t>(cfg_.timeToleranceSec))
+        return;  // Т-04: микросхема точнее сети, расхождение допустимое
+
+    const bool jump = absDelta > static_cast<int64_t>(cfg_.roleSwitchDelayMs / 1000);
+    const uint32_t lastSync = state_.lastSyncSec();
+    for (size_t i = 0; i < state_.count(); ++i) {
+        LeafMeasurement& m = state_.at(i);
+        int64_t t = m.time;
+        if ((m.flags & LeafMeasurement::TimeExact) == 0) {
+            t += delta;  // свои часы -> точное время
             m.flags |= LeafMeasurement::TimeExact;
+        } else if (jump && lastSync != 0 && m.time > lastSync && own > lastSync) {
+            t += delta * static_cast<int64_t>(m.time - lastSync) / static_cast<int64_t>(own - lastSync);
+        } else {
+            continue;
         }
+        m.time = t > 0 ? static_cast<uint32_t>(t) : 0;
+    }
+    if (!exact_ || jump) {  // расписание - на новые часы
         if (state_.lastSendSec() != 0) {
             const int64_t t = static_cast<int64_t>(state_.lastSendSec()) + delta;
             state_.setLastSendSec(t > 0 ? static_cast<uint32_t>(t) : 1);
         }
-        if (state_.nextMeasureSec() != 0) {  // расписание замеров - на новые часы
+        if (state_.nextMeasureSec() != 0) {
             const int64_t t = static_cast<int64_t>(state_.nextMeasureSec()) + delta;
             state_.setNextMeasureSec(t > 0 ? static_cast<uint32_t>(t) : 1);
         }
     }
+    if (exact_ && jump) notify(LeafEvent::TimeJump, static_cast<uint32_t>(absDelta));
     timeSec_ = unixSec;
     baseMs_ = clock_.nowMs();
     exact_ = true;
     timeChanged_ = true;
+    state_.setLastSyncSec(unixSec);
     notify(LeafEvent::TimeSet, unixSec);
 }
 

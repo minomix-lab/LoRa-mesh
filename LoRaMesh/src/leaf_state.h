@@ -7,8 +7,8 @@
 //
 // Что хранится: номер следующего пакета, буфер из N_буф замеров (самый
 // старый вытесняется, В-03), номера N_ком последних выполненных команд,
-// текущие T_зам и T_отпр, время последней отправки и следующего замера,
-// коды датчиков.
+// текущие T_зам и T_отпр, время последней отправки, следующего замера и
+// последней подводки часов, коды датчиков.
 //
 // Идея из LoRaMesher (src/types/storage/rtc_state_store.cpp,
 // github.com/LoRaMesher/LoRaMesher, лицензия MIT): состояние в RTC-памяти
@@ -38,7 +38,7 @@ struct LeafMeasurement {
 
 class LeafState {
 public:
-    static constexpr uint16_t kVersion = 2;                     // менять при смене устройства памяти
+    static constexpr uint16_t kVersion = 3;                     // менять при смене устройства памяти
     static constexpr size_t kBufferSize = Config::leafBufferSize;  // N_буф
     static constexpr size_t kSensors = Config::leafSensors;
     static constexpr size_t kCommands = Config::commandMemory;     // N_ком
@@ -111,6 +111,11 @@ public:
     // Когда следующий замер, секунды (те же часы), 0 - ещё не мерил.
     uint32_t nextMeasureSec() const { return d_.nextMeasureSec; }
     void setNextMeasureSec(uint32_t sec) { d_.nextMeasureSec = sec; }
+    // Когда часы последний раз подводили по сети (UNIX), 0 - не подводили.
+    // По нему лист знает, насколько могли уйти часы (Т-07), и пересчитывает
+    // время замеров при большой подводке (Т-06).
+    uint32_t lastSyncSec() const { return d_.lastSyncSec; }
+    void setLastSyncSec(uint32_t sec) { d_.lastSyncSec = sec; }
 
 private:
     // Всё, что пишется в память во сне, - одним куском без пропусков.
@@ -121,6 +126,7 @@ private:
         uint32_t sendPeriodMs;
         uint32_t lastSendSec;
         uint32_t nextMeasureSec;
+        uint32_t lastSyncSec;
         uint32_t lost;
         uint16_t head;   // где самый старый замер
         uint16_t count;  // сколько замеров в буфере

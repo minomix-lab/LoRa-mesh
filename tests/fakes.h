@@ -76,6 +76,8 @@ public:
     uint32_t transmissions = 0;  // всего передач
     uint32_t collisions = 0;     // сколько раз приёмник потерял пакет из-за наложения
     uint32_t txBy[kMaxNodes] = {};
+    uint8_t last[kMaxPacket] = {};  // последний переданный пакет (любым узлом)
+    size_t lastLen = 0;
 
 private:
     struct Tx {
@@ -176,6 +178,10 @@ inline int FakeMedium::transmit(int from, const uint8_t* data, size_t len) {
         }
     }
     if (slot < 0) return -1;
+    if (len <= kMaxPacket) {
+        memcpy(last, data, len);
+        lastLen = len;
+    }
     Tx& x = log_[slot];
     x.used = true;
     x.delivered = false;
