@@ -1,5 +1,6 @@
 {
   "gateway": 1,
+  "source": "lora",
   "packets": [
     { "received_at": "2026-12-18T10:05:00Z", "rssi": -87, "snr": 7.5,
       "data": "BwI0Eu++NcggBCVrBgUDASkJLgksCYj/AAACfBWGFZAVmhWkFQOUJ5MnkieRJ5An" },

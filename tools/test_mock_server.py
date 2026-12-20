@@ -37,6 +37,23 @@ def result_packet(device, seq, cmd_id, status=ms.STATUS_DONE, data=b""):
             + ms.put16(cmd_id) + bytes((status, len(data))) + data)
 
 
+def data_packet(device, seq, first_time, period, sensors, exact=False, battery=200):
+    """Пакет замеров: sensors - [(код, [сырые значения])], у всех одинаковое число замеров."""
+    flags = ms.FLAG_NEED_ACK | (ms.FLAG_TIME_EXACT if exact else 0)
+    samples = len(sensors[0][1])
+    pkt = bytearray(ms.encode_header(1, ms.TYPE_DATA, ms.ROLE_LEAF, device, seq, 4, flags))
+    pkt += bytes([battery]) + first_time.to_bytes(4, "little") + bytes([period // 10, samples, len(sensors)])
+    for code, raws in sensors:
+        width = ms.SENSORS[code][1]
+        pkt += ms.write_code(code) + b"".join(r.to_bytes(width, "little") for r in raws)
+    return bytes(pkt)
+
+
+def uplink_at(received_at, *packets):
+    return {"gateway": 1, "packets": [
+        {"received_at": received_at, "rssi": -60, "snr": 9.25, "data": b64(p)} for p in packets]}
+
+
 def quiet_server(**kw):
     lines = []
     core = ms.MockServer(first_id=5, out=lines.append, **kw)
@@ -148,6 +165,98 @@ class Uplink(unittest.TestCase):
         received = ms.parse_time("2026-12-18T10:05:00Z", 0)
         self.assertEqual(ms.stamp(received - 300), core.rows[0]["time"])
         self.assertFalse(core.rows[0]["exact"])
+
+
+class RepeatedSamples(unittest.TestCase):
+    """Лист не получил подтверждения и прислал те же замеры в пакете с новым
+    номером (на платах: пакет 14922 - 9 замеров, 14923 - те же 9 и ещё 6)."""
+
+    TEMPS = [2100, 2110, 2120]
+    HUMS = [4000, 0xFFFF, 4020]       # второй замер влажности - «нет значения»
+
+    def first(self, core):
+        # Время примерное: первый замер 120 с назад от приёма 10:05:00, шаг 60 с.
+        pkt = data_packet(7, 14922, 120, 60, [(1, self.TEMPS), (2, self.HUMS)])
+        core.uplink(uplink_at("2026-12-18T10:05:00Z", pkt), T0)
+
+    def test_same_samples_in_new_packet_dropped(self):
+        core, lines = quiet_server()
+        self.first(core)
+        self.assertEqual(3, len(core.rows))
+        # Через 61 с: те же 3 замера (у копии время сдвинулось на 1 с) и 2 новых.
+        pkt = data_packet(7, 14923, 180, 60, [(1, self.TEMPS + [2130, 2140]),
+                                               (2, self.HUMS + [4030, 4040])])
+        code, ans = core.uplink(uplink_at("2026-12-18T10:06:01Z", pkt), T0 + 61)
+        self.assertEqual((200, 1), (code, ans["accepted"]))   # пакет новый, отсев по номеру не сработал
+        self.assertEqual(5, len(core.rows))
+        self.assertEqual(5, len(core.archive))
+        self.assertEqual(3, core.stats["sample_duplicates"])
+        self.assertIn("(повторов замеров: 3)", lines[-1])
+        self.assertIn("температура 21,30 °C", lines[-1])
+        self.assertNotIn("температура 21,00 °C", lines[-1])
+        self.assertEqual(3, core.state(T0 + 61)["stats"]["sample_duplicates"])
+        # Только повторы - пакет принят, но новых замеров нет.
+        # Время сдвинулось на 2 с - всё ещё повтор (предел включительно).
+        pkt = data_packet(7, 14924, 183, 60, [(1, self.TEMPS), (2, self.HUMS)])
+        core.uplink(uplink_at("2026-12-18T10:06:01Z", pkt), T0 + 62)
+        self.assertIn("новых замеров нет (повторов замеров: 3)", lines[-1])
+        self.assertEqual(5, len(core.rows))
+
+    def test_different_values_or_time_kept(self):
+        core, lines = quiet_server()
+        self.first(core)
+        # Одно значение другое (влажность вместо «нет значения») - не повтор.
+        pkt = data_packet(7, 14923, 120, 60, [(1, self.TEMPS), (2, [4000, 4010, 4020])])
+        core.uplink(uplink_at("2026-12-18T10:05:00Z", pkt), T0 + 1)
+        self.assertEqual(4, len(core.rows))
+        self.assertEqual(2, core.stats["sample_duplicates"])
+        # Те же значения, но время разошлось на 3 с (больше 2) - не повтор.
+        pkt = data_packet(7, 14925, 123, 60, [(1, self.TEMPS), (2, self.HUMS)])
+        core.uplink(uplink_at("2026-12-18T10:05:00Z", pkt), T0 + 2)
+        self.assertEqual(7, len(core.rows))
+        # Те же значения и время, но другое устройство - не повтор.
+        pkt = data_packet(8, 14922, 120, 60, [(1, self.TEMPS), (2, self.HUMS)])
+        core.uplink(uplink_at("2026-12-18T10:05:00Z", pkt), T0 + 3)
+        self.assertEqual(10, len(core.rows))
+        self.assertEqual(2, core.stats["sample_duplicates"])
+        self.assertNotIn("повторов замеров", lines[-1])
+
+    def test_exact_time_within_two_seconds(self):
+        core, _ = quiet_server()
+        t = int(T0)
+        core.uplink(uplink_at("2026-12-18T10:05:00Z", data_packet(3, 1, t, 60, [(6, [40])], exact=True)), T0)
+        core.uplink(uplink_at("2026-12-18T10:05:00Z", data_packet(3, 2, t + 2, 60, [(6, [40])], exact=True)), T0)
+        self.assertEqual(1, len(core.rows))
+        core.uplink(uplink_at("2026-12-18T10:05:00Z", data_packet(3, 3, t - 3, 60, [(6, [40])], exact=True)), T0)
+        self.assertEqual(2, len(core.rows))
+
+
+class Export(unittest.TestCase):
+    def test_table_columns_and_cells(self):
+        core, _ = quiet_server()
+        pkt = data_packet(7, 14922, 120, 60, [(1, [2345, 0x10000 - 120]), (2, [5500, 0xFFFF])])
+        core.uplink(uplink_at("2026-12-18T10:05:00Z", pkt), T0)
+        core.uplink(uplink_at("2026-12-18T10:05:00Z", data_packet(
+            9, 5, int(T0), 60, [(6, [42])], exact=True, battery=0)), T0, ms.USB)
+        header, rows = core.export_table()
+        self.assertEqual(["Устройство", "Пакет", "Время замера", "Время примерное",
+                          "температура, °C", "влажность, %", "шум, дБ",
+                          "Заряд, %", "RSSI", "SNR", "Канал", "Время приёма"], header)
+        received = ms.parse_time("2026-12-18T10:05:00Z", 0)
+        self.assertEqual(["7", "14922", ms.iso_local(received - 120), "да", "23,45", "55,00", "",
+                          "79", "-60", "9,25", "Wi-Fi", ms.iso_local(received)], rows[0])
+        self.assertEqual(["-1,20", ""], rows[1][4:6])          # «нет значения» - пустая ячейка
+        self.assertEqual(["9", "5", ms.iso_local(T0), "", "", "", "42", "от сети"], rows[2][:8])
+        self.assertEqual("USB", rows[2][10])
+
+    def test_csv_and_tsv_text(self):
+        header = ["Устройство", "температура, °C"]
+        csv = ms.table_csv(header, [["7", "23,45"], ["8", ""]])
+        self.assertTrue(csv.startswith(b"\xef\xbb\xbf"))      # BOM: Excel видит UTF-8
+        self.assertEqual("\ufeffУстройство;температура, °C\r\n7;23,45\r\n8;\r\n", csv.decode("utf-8"))
+        self.assertEqual('"a;b";"say ""hi"""\r\n', ms.table_csv(["a;b", 'say "hi"'], [])[3:].decode())
+        tsv = ms.table_tsv(header, [["7", "23,45"]]).decode("utf-8")
+        self.assertEqual("Устройство\tтемпература, °C\r\n7\t23,45\r\n", tsv)
 
 
 class Commands(unittest.TestCase):
@@ -303,6 +412,32 @@ class OverHttp(unittest.TestCase):
         self.assertEqual("отправлена шлюзом", mine["state_text"])
         self.assertTrue(state["gateway"]["online"])
         self.assertEqual(400, self.request("/downlink?sent=abc")[0])
+
+    def test_export_csv_and_tsv(self):
+        pkt = data_packet(321, 77, 60, 60, [(1, [2345, 2350]), (2, [0xFFFF, 4100])])
+        self.request("/uplink", uplink_at("2026-12-18T10:05:00Z", pkt))
+        code, ctype, body = self.request("/export.csv")
+        self.assertEqual((200, "text/csv"), (code, ctype))
+        self.assertTrue(body.startswith(b"\xef\xbb\xbf"))
+        lines = body.decode("utf-8-sig").split("\r\n")
+        head = lines[0].split(";")
+        self.assertEqual(["Устройство", "Пакет", "Время замера", "Время примерное"], head[:4])
+        self.assertIn("температура, °C", head)
+        self.assertEqual(["Заряд, %", "RSSI", "SNR", "Канал", "Время приёма"], head[-5:])
+        mine = [ln.split(";") for ln in lines[1:] if ln.startswith("321;77;")]
+        self.assertEqual(2, len(mine))
+        t, h = head.index("температура, °C"), head.index("влажность, %")
+        self.assertEqual(("23,45", ""), (mine[0][t], mine[0][h]))   # запятая; «нет значения» - пусто
+        self.assertEqual(("23,50", "41,00"), (mine[1][t], mine[1][h]))
+        self.assertEqual("9,25", mine[0][head.index("SNR")])
+        with urllib.request.urlopen(self.base + "/export.csv", timeout=5) as r:
+            self.assertIn("attachment", r.headers.get("Content-Disposition"))
+            self.assertIn(".csv", r.headers.get("Content-Disposition"))
+        code, ctype, body = self.request("/export.tsv")
+        self.assertEqual((200, "text/plain"), (code, ctype))
+        text = body.decode("utf-8")
+        self.assertTrue(text.startswith("Устройство\tПакет\t"))
+        self.assertIn("321\t77\t", text)
 
     def test_downlink_post_reports(self):
         code, _, body = self.request("/api/command", {"device": 2, "kind": "status"})

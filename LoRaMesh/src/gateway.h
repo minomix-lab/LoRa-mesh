@@ -66,7 +66,12 @@ public:
         uint32_t downlinkAir = 0;   // пакетов с сервера передано в эфир
         uint32_t downlinkBad = 0;   // испорченных пакетов с сервера
         uint32_t beacons = 0;       // маяков
+        uint32_t deferred = 0;      // раз разговор с сервером отложен ради ответа листу
     };
+
+    // Дольше этого разговор с сервером не откладывается, даже если ответы
+    // листам идут один за другим.
+    static constexpr uint32_t kMaxDeferMs = 2000;
 
     // detail - число для печати: сколько пакетов, код ответа, номер команды.
     using Listener = void (*)(GatewayEvent ev, int32_t detail, void* ctx);
@@ -125,6 +130,8 @@ private:
     uint32_t lastBeaconMs_ = 0;
     bool polledOnce_ = false;
     uint32_t lastPollMs_ = 0;
+    bool deferring_ = false;   // откладываем разговор с сервером
+    uint32_t deferSinceMs_ = 0;
 
     Listener listener_ = nullptr;
     void* listenerCtx_ = nullptr;

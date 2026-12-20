@@ -115,7 +115,8 @@ async function refresh() {
     showRows(s.measurements);
     showLog(s.log);
     $("stats").textContent = "принято пакетов " + s.stats.packets + ", повторов " +
-      s.stats.duplicates + ", испорченных " + s.stats.bad;
+      s.stats.duplicates + ", испорченных " + s.stats.bad + "; замеров сохранено " +
+      s.stats.stored + ", повторов замеров отброшено " + s.stats.sample_duplicates;
   } catch (e) {
     $("gateway").textContent = "нет связи с заглушкой";
     $("gateway").className = "badge off";
@@ -148,6 +149,53 @@ function updateForm() {
   $("on-box").hidden = kind !== "sensor";
 }
 
+// Запасной способ копирования: скрытое поле и команда «копировать» браузера.
+function copyByTextarea(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.left = "-9999px";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch (e) {
+    ok = false;
+  }
+  ta.remove();
+  return ok;
+}
+
+// Все замеры (не только видимые 300) текстом через табуляцию - с сервера.
+async function copyAll() {
+  const msg = $("export-msg");
+  msg.className = "hint";
+  try {
+    const r = await fetch("/export.tsv", { cache: "no-store" });
+    if (!r.ok) throw new Error("ошибка " + r.status);
+    const text = await r.text();
+    const count = Math.max(0, text.split("\r\n").length - 2);  // без заголовка и пустой последней
+    let ok = false;
+    if (navigator.clipboard && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      } catch (e) {
+        ok = false;
+      }
+    }
+    if (!ok) ok = copyByTextarea(text);
+    if (!ok) throw new Error("браузер не дал доступ к буферу обмена, скачайте CSV");
+    msg.textContent = "скопировано замеров: " + count + " - вставьте в Excel или Obsidian (Ctrl+V)";
+  } catch (e) {
+    msg.className = "hint err";
+    msg.textContent = "не получилось: " + e.message;
+  }
+}
+
+$("copy-all").addEventListener("click", copyAll);
 $("kind").addEventListener("change", updateForm);
 $("command").addEventListener("submit", (ev) => {
   ev.preventDefault();

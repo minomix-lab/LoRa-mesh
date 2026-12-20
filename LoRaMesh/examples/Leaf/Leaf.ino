@@ -17,8 +17,16 @@
 // настоящий глубокий сон: USB на время сна пропадает, монитор порта
 // показывает только обрывки, а замеры видно в окне заглушки сервера.
 // Ток во сне мерить только с true.
+//
+// Экран (каждое пробуждение): номер листа и пробуждения, время, последний
+// замер, сколько замеров в памяти, итог последнего сеанса, заряд, на
+// сколько засыпаю. Нет экрана - всё работает, просто без картинки.
+// Светодиод: короткая вспышка - проснулся; две вспышки - замеры доставлены;
+// одна долгая (полсекунды) - сеанс не удался (никто не ответил, канал
+// занят, ошибка радио, нет пути к шлюзу).
 
 #include <LoRaMesh.h>
+#include <status_screen.h>
 
 #if defined(ARDUINO_LILYGO_T3S3_SX1262) && !ARDUINO_USB_CDC_ON_BOOT
 #error "Включите Инструменты - USB CDC On Boot - Enabled"
@@ -36,6 +44,10 @@ const bool REAL_SLEEP = false;   // см. выше
 const bool HAVE_BATTERY = false;
 // Иногда (примерно раз в 8 замеров) датчик влажности «не отвечает» (В-19).
 const bool SIMULATE_SENSOR_FAILURE = true;
+// Экран тратит ток: пока он показывает картинку, это несколько мА, и при
+// настоящем сне тоже - картинка остаётся, экран продолжает её рисовать.
+// Для замера тока во сне поставьте false: экран будет погашен (уснёт).
+const bool SHOW_SCREEN = true;
 
 // Датчики: коды из «Формата бинарного пакета» и ширина значения в байтах.
 const uint16_t SENSOR_CODES[] = {1, 2};  // 1 - температура (0,01 °C), 2 - влажность (0,01 %)
@@ -57,6 +69,15 @@ Config makeConfig() {
 }
 
 LoRaMeshLeaf leaf(makeConfig());
+StatusScreen screen;
+StatusLed led(kPinsT3S3.led);
+
+// Для экрана: последний замер и итог последнего сеанса. RTC_DATA_ATTR -
+// в памяти, которая не стирается в глубоком сне (иначе после настоящего
+// сна всё начиналось бы с нуля).
+RTC_DATA_ATTR int32_t lastValues[2] = {0, 0};
+RTC_DATA_ATTR uint16_t lastPresent = 0;  // 0 - замеров ещё не было
+RTC_DATA_ATTR int8_t lastSession = -1;   // -1 - сеансов ещё не было
 
 // Выдуманные датчики: значение медленно гуляет в своих пределах.
 // Номер пробуждения перемешивается, чтобы значения не повторялись.
@@ -97,6 +118,55 @@ const char* resultName(SessionResult r) {
         case SessionResult::NothingToSend: return "нечего отправлять";
     }
     return "?";
+}
+
+// Итог сеанса коротко - для экрана (до 13 знаков после «сеанс: »).
+const char* resultShort(SessionResult r) {
+    switch (r) {
+        case SessionResult::Running: return "идёт...";
+        case SessionResult::Delivered: return "доставлено";
+        case SessionResult::KeptNoGateway: return "нет шлюза";
+        case SessionResult::NoAck: return "нет ответа";
+        case SessionResult::ChannelBusy: return "канал занят";
+        case SessionResult::TxError: return "ошибка радио";
+        case SessionResult::BatteryCritical: return "батарея села";
+        case SessionResult::NothingToSend: return "нечего слать";
+    }
+    return "?";
+}
+
+// Экран: 8 строк по 21 знаку. status - что плата делает сейчас.
+void drawScreen(const char* status) {
+    if (!SHOW_SCREEN) return;
+    screen.clear();
+    screen.line(0, "Лист %u  пробужд. %lu", DEVICE_ID, (unsigned long)leaf.wakeCount());
+    const uint32_t sec = leaf.nowSec();
+    if (leaf.timeExact()) {
+        const uint32_t day = sec % 86400;  // время UTC
+        screen.line(1, "время %02lu:%02lu:%02lu UTC", (unsigned long)(day / 3600),
+                    (unsigned long)(day / 60 % 60), (unsigned long)(day % 60));
+    } else {
+        screen.line(1, "%lu с от вкл.", (unsigned long)sec);
+    }
+    if (lastPresent == 0) {
+        screen.line(2, "замеров ещё не было");
+    } else if (lastPresent & 0x2) {
+        screen.line(2, "%ld.%02ld°C  %ld.%02ld%%", (long)(lastValues[0] / 100),
+                    (long)(lastValues[0] % 100), (long)(lastValues[1] / 100),
+                    (long)(lastValues[1] % 100));
+    } else {
+        screen.line(2, "%ld.%02ld°C  влажн. --", (long)(lastValues[0] / 100),
+                    (long)(lastValues[0] % 100));
+    }
+    screen.line(3, "в памяти %u замеров", (unsigned)leaf.leaf().state().count());
+    screen.line(4, "сеанс: %s",
+                lastSession < 0 ? "ещё не было" : resultShort(static_cast<SessionResult>(lastSession)));
+    const uint16_t mv = leaf.leaf().batteryMv();
+    if (mv) screen.line(5, "заряд %u мВ", (unsigned)mv);
+    else screen.line(5, "заряд неизвестен");
+    screen.line(6, "%s", status);
+    screen.line(7, "сон %s", REAL_SLEEP ? "настоящий" : "понарошку");
+    screen.show();
 }
 
 void printTime(uint32_t sec, bool exact) {
@@ -167,7 +237,12 @@ void setup() {
     const uint32_t waitMs = esp_reset_reason() == ESP_RST_DEEPSLEEP ? 300 : 3000;
     while (!Serial && millis() < waitMs) {
     }
-    pinMode(kPinsT3S3.led, OUTPUT);
+    led.begin();
+    if (SHOW_SCREEN) {
+        if (!screen.begin()) Serial.println("Экрана нет - работаю без него.");
+    } else if (esp_reset_reason() != ESP_RST_DEEPSLEEP && screen.begin()) {
+        screen.off();  // экран не нужен - погасить один раз при включении, он так и спит
+    }
     leaf.setRealSleep(REAL_SLEEP);
     leaf.onEvent(onLeafEvent);
     if (esp_reset_reason() != ESP_RST_DEEPSLEEP) {
@@ -185,7 +260,7 @@ void setup() {
 void loop() {
     const LeafState::LoadResult load = leaf.begin();
     leaf.setSensors(SENSOR_CODES, SENSOR_WIDTHS, 2);
-    digitalWrite(kPinsT3S3.led, HIGH);
+    led.blinkNow(1, 30);  // проснулся
 
     Serial.printf("-- пробуждение %lu (%s), время ", (unsigned long)leaf.wakeCount(),
                   reasonName(leaf.resetReason()));
@@ -204,16 +279,27 @@ void loop() {
                       (long)(values[0] % 100));
         if (present & 0x2) Serial.printf("%ld,%02ld %%\n", (long)(values[1] / 100), (long)(values[1] % 100));
         else Serial.println("нет значения (датчик не ответил)");
+        lastValues[0] = values[0];
+        lastValues[1] = values[1];
+        lastPresent = present;
     }
 
     if (leaf.sendDue()) {
         Serial.printf("пора отправлять: %u замеров\n", (unsigned)leaf.leaf().state().count());
+        drawScreen("отправляю замеры...");
         const SessionResult r = leaf.runSession();
         Serial.printf("сеанс: %s\n", resultName(r));
+        lastSession = static_cast<int8_t>(r);
+        if (r == SessionResult::Delivered) led.blinkNow(2, 60, 150);  // доставлено
+        else if (r != SessionResult::NothingToSend && r != SessionResult::BatteryCritical)
+            led.blinkNow(1, 500);  // не удалось (при севшей батарее не мигаю - бережём заряд)
     }
 
-    digitalWrite(kPinsT3S3.led, LOW);
     const uint32_t ms = leaf.leaf().sleepMs();
     Serial.printf("сплю %lu,%lu с\n", (unsigned long)(ms / 1000), (unsigned long)(ms % 1000 / 100));
+    char status[32];
+    snprintf(status, sizeof(status), "сплю %lu.%lu с", (unsigned long)(ms / 1000),
+             (unsigned long)(ms % 1000 / 100));
+    drawScreen(status);
     leaf.sleepUntilNext();
 }

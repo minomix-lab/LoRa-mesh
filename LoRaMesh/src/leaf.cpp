@@ -316,10 +316,14 @@ void Leaf::transmit(uint32_t now) {
     }
     ++stats_.transmissions;
     notify(LeafEvent::PacketSent, seq_);
-    // send ждёт конца передачи; t_отв считается от её конца. Отсчёт от
-    // начала плюс длительность пакета годится и для радио, которое
-    // возвращается сразу (заглушка в проверках).
-    untilMs_ = now + radio_.airTimeMs(writer_.size()) + cfg_.ackWaitMs;
+    // t_отв считается от конца передачи. send настоящего радио ждёт конца
+    // передачи, и она может занять больше расчётного (проверка 5а: до 1 с
+    // после пробуждения радио), поэтому берётся позднее из двух: «сейчас»
+    // после send и «начало плюс длительность пакета» (заглушка в проверках
+    // возвращается сразу).
+    const uint32_t after = clock_.nowMs();
+    const uint32_t planned = now + radio_.airTimeMs(writer_.size());
+    untilMs_ = (due(after, planned) ? after : planned) + cfg_.ackWaitMs;
     phase_ = Phase::Listen;
 }
 

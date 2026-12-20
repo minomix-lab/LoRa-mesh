@@ -76,7 +76,7 @@ void test_json_matches_sample() {
     TEST_ASSERT_TRUE(u.push(kSample, sizeof(kSample), -87, 7.5f, kSampleTime, 1000));
     const size_t n = u.buildJson(1, 1000, json, sizeof(json));
     const char* expected =
-        "{\"gateway\":1,\"packets\":[{\"received_at\":\"2026-12-18T10:05:00Z\","
+        "{\"gateway\":1,\"source\":\"lora\",\"packets\":[{\"received_at\":\"2026-12-18T10:05:00Z\","
         "\"rssi\":-87,\"snr\":7.5,\"data\":\"AQIAAwQSAQ==\"}]}";
     TEST_ASSERT_EQUAL_STRING(expected, json);
     TEST_ASSERT_EQUAL(strlen(expected), n);
@@ -92,7 +92,7 @@ void test_json_details() {
     u.addStatus(17, true);  // отметки в POST не идут
     u.buildJson(65535, 0, json, sizeof(json));
     const char* expected =
-        "{\"gateway\":65535,\"packets\":["
+        "{\"gateway\":65535,\"source\":\"lora\",\"packets\":["
         "{\"received_at\":null,\"rssi\":-120,\"snr\":-12.3,\"data\":\"AQ==\"},"
         "{\"received_at\":\"2000-02-29T23:59:59Z\",\"rssi\":0,\"snr\":0.0,\"data\":\"AQI=\"},"
         "{\"received_at\":\"1970-01-02T00:00:00Z\",\"rssi\":-5,\"snr\":0.0,\"data\":\"AQIA\"}]}";
@@ -161,7 +161,7 @@ void test_expire_after_keep_time() {
     // buildJson сам стирает просроченные.
     TEST_ASSERT_TRUE(u.buildJson(1, t0 + 10 * 60000UL + keep, json, sizeof(json)) > 0);
     TEST_ASSERT_EQUAL(0, u.size());
-    TEST_ASSERT_EQUAL_STRING("{\"gateway\":1,\"packets\":[]}", json);
+    TEST_ASSERT_EQUAL_STRING("{\"gateway\":1,\"source\":\"lora\",\"packets\":[]}", json);
 }
 
 // Паузы повтора: 1, 2, 4... с, не больше t_повт.макс; удача сбрасывает.

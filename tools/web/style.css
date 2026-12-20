@@ -32,6 +32,9 @@ label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color:
 input, select, button { font: inherit; padding: 6px 8px; border: 1px solid #b9c2cc; border-radius: 6px; }
 input[type="number"] { width: 110px; }
 button { background: #1f6feb; color: #ffffff; border-color: #1f6feb; cursor: pointer; }
+a.button { font: inherit; padding: 6px 8px; border: 1px solid #1f6feb; border-radius: 6px; background: #ffffff; color: #1f6feb; text-decoration: none; }
+.export { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 6px; }
+#export-msg.err { color: #8c2219; }
 button.small { padding: 2px 8px; font-size: 13px; background: #ffffff; color: #8c2219; border-color: #d9a5a0; }
 .hint { color: #6a7581; font-size: 13px; font-weight: normal; }
 #form-msg { font-size: 13px; }
