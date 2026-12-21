@@ -2,6 +2,12 @@
 // замеры и время от времени отправляет их в сеть, а потом снова спит.
 //
 // Плата LilyGo T3S3 SX1262. Монитор порта - скорость 115200.
+// Подходит и ESP8266 с модулем SX1276 (Инструменты - Плата - «NodeMCU 1.0
+// (ESP-12E Module)»), радио и выводы скетч берёт сам. Отличия ESP8266:
+// экрана нет; в памяти во сне 16 замеров, а не 64; для настоящего сна
+// (REAL_SLEEP = true) GPIO16 (D0) соединить проводом с RST - иначе плата
+// не проснётся; сон дольше ~3,5 ч идёт частями; счётчик «доставлено N из M»
+// после настоящего сна у ESP8266 начинается заново.
 // Для показа замер раз в 10 с, отправка раз в 60 с (при LONG_RANGE -
 // раз в 5 и раз в 20 с, см. ниже). Датчиков нет -
 // значения выдуманные: температура 20-25 °C, влажность 40-60 %; иногда
@@ -69,7 +75,11 @@ const uint8_t SENSOR_WIDTHS[] = {2, 2};
 
 // Заряд: на T3S3 аккумулятор подключён к выводу 1 через делитель пополам.
 uint16_t readBatteryMv() {
-    return static_cast<uint16_t>(analogReadMilliVolts(kPinsT3S3.batteryAdc) * 2);
+#if defined(ESP32)
+    return static_cast<uint16_t>(analogReadMilliVolts(kPinsDefault.batteryAdc) * 2);
+#else
+    return 0;  // ESP8266: делитель на A0 у каждой платы свой - заряд неизвестен
+#endif
 }
 
 Config makeConfig() {
@@ -88,11 +98,14 @@ Config makeConfig() {
 
 LoRaMeshLeaf leaf(makeConfig());
 StatusScreen screen;
-StatusLed led(kPinsT3S3.led);
+StatusLed led(kPinsDefault.led, kPinsDefault.ledActiveLow);
 
 // Для экрана: последний замер и итог последнего сеанса. RTC_DATA_ATTR -
 // в памяти, которая не стирается в глубоком сне (иначе после настоящего
-// сна всё начиналось бы с нуля).
+// сна всё начиналось бы с нуля). У ESP8266 такой памяти нет - обычная.
+#ifndef RTC_DATA_ATTR
+#define RTC_DATA_ATTR
+#endif
 RTC_DATA_ATTR int32_t lastValues[2] = {0, 0};
 RTC_DATA_ATTR uint16_t lastPresent = 0;  // 0 - замеров ещё не было
 RTC_DATA_ATTR int8_t lastSession = -1;   // -1 - сеансов ещё не было
@@ -101,8 +114,17 @@ RTC_DATA_ATTR uint32_t sessionsTried = 0, sessionsOk = 0;
 
 // Выдуманные датчики: значение медленно гуляет в своих пределах.
 // Номер пробуждения перемешивается, чтобы значения не повторялись.
+// Случайное число от аппаратного генератора платы.
+uint32_t boardRandom() {
+#if defined(ESP8266)
+    return ESP.random();
+#else
+    return esp_random();
+#endif
+}
+
 int32_t fakeValue(int32_t lo, int32_t hi, uint32_t salt) {
-    const uint32_t r = esp_random() ^ (salt * 2654435761UL);
+    const uint32_t r = boardRandom() ^ (salt * 2654435761UL);
     return lo + static_cast<int32_t>(r % static_cast<uint32_t>(hi - lo + 1));
 }
 
@@ -289,19 +311,20 @@ void setup() {
     Serial.begin(115200);
     // После включения дать монитору порта подключиться; после сна не ждать
     // долго - каждая секунда бодрствования тратит батарею.
-    const uint32_t waitMs = esp_reset_reason() == ESP_RST_DEEPSLEEP ? 300 : 3000;
+    const bool afterSleep = espResetReason() == ResetReason::DeepSleep;
+    const uint32_t waitMs = afterSleep ? 300 : 3000;
     while (!Serial && millis() < waitMs) {
     }
     led.begin();
     if (SHOW_SCREEN) {
         if (!screen.begin()) Serial.println("Экрана нет - работаю без него.");
-    } else if (esp_reset_reason() != ESP_RST_DEEPSLEEP && screen.begin()) {
+    } else if (!afterSleep && screen.begin()) {
         screen.off();  // экран не нужен - погасить один раз при включении, он так и спит
     }
     leaf.setRealSleep(REAL_SLEEP);
     leaf.onEvent(onLeafEvent);
     leaf.onCommand(onCommand);
-    if (esp_reset_reason() != ESP_RST_DEEPSLEEP) {
+    if (!afterSleep) {
         Serial.println();
         Serial.printf("Leaf: лист %u, замер раз в %lu с, отправка раз в %lu с, сон %s\n", DEVICE_ID,
                       (unsigned long)(leaf.config().measurePeriodMs / 1000),
@@ -337,7 +360,7 @@ void loop() {
         const uint32_t salt = leaf.wakeCount();
         const int32_t values[2] = {fakeValue(2000, 2500, salt), fakeValue(4000, 6000, salt + 7)};
         uint16_t present = 0x3;  // оба датчика ответили
-        if (SIMULATE_SENSOR_FAILURE && esp_random() % 8 == 0) present = 0x1;  // влажность молчит
+        if (SIMULATE_SENSOR_FAILURE && boardRandom() % 8 == 0) present = 0x1;  // влажность молчит
         // Датчик, выключенный командой 3, можно не опрашивать (экономия заряда).
         if (!leaf.sensorOn(1)) present &= ~0x2;
         if (!leaf.addMeasurement(values, present))

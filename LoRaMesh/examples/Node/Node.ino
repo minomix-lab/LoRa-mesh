@@ -2,6 +2,11 @@
 //
 // Прошейте этим скетчем несколько плат LilyGo T3S3 SX1262, у каждой
 // свой DEVICE_ID (1, 2, 3...). Монитор порта - скорость 115200.
+// Подходит и ESP8266 с модулем SX1276 (Инструменты - Плата - «NodeMCU 1.0
+// (ESP-12E Module)»): радио и выводы скетч берёт сам (kPinsDefault в
+// config.h, выводы - проверить по плате самотестом ESP8266_SX1276_SelfTest).
+// У ESP8266 кнопка BOOT называется FLASH, экрана нет, светодиод - синий на
+// модуле, а меньше 2 дБм модуль SX1276 не умеет (вместо -9 будет 2).
 // Плата печатает каждое событие:
 //   принят пакет 1:17, RSSI -50 - жду паузу и передам дальше
 //   передал дальше 1:17 (осталось прыжков 3)
@@ -27,7 +32,11 @@ using namespace loramesh;
 
 // ---- Настройки этой платы ----
 const uint16_t DEVICE_ID = 1;     // у каждой платы свой: 1, 2, 3...
-const int8_t TX_POWER_DBM = -9;   // -9 - самая слабая (для проверки на столе); в сети - 14
+// Дальность: true - SF10 и 14 дБм, как в примерах Leaf и Gateway (должно
+// совпадать у всех плат сети, иначе они не слышат друг друга); false -
+// SF7 и -9 дБм (самая слабая, для проверки на столе).
+const bool LONG_RANGE = true;
+const int8_t TX_POWER_DBM = LONG_RANGE ? 14 : -9;
 // Только для проверки на столе: true - плата не слышит пакеты, пришедшие
 // прямо от отправителя, а только переданные кем-то дальше. Так плата
 // «стоит далеко», даже если лежит рядом. В настоящей сети - false.
@@ -37,12 +46,16 @@ Config makeConfig() {
     Config c;
     c.deviceId = DEVICE_ID;
     c.txPowerDbm = TX_POWER_DBM;
+    if (LONG_RANGE) {
+        c.spreadingFactor = 10;  // как у Leaf и Gateway
+        c.ackWaitMs = 2000;
+    }
     return c;
 }
 
 LoRaMesh mesh(makeConfig());
 StatusScreen screen;
-StatusLed led(kPinsT3S3.led);
+StatusLed led(kPinsDefault.led, kPinsDefault.ledActiveLow);
 
 bool lastButton = HIGH;
 uint32_t lastStatsMs = 0;
@@ -219,7 +232,7 @@ void setup() {
     Serial.begin(115200);
     while (!Serial && millis() < 3000) {
     }
-    pinMode(kPinsT3S3.button, INPUT_PULLUP);
+    pinMode(kPinsDefault.button, INPUT_PULLUP);
     led.begin();
 
     Serial.println();
@@ -248,8 +261,13 @@ void setup() {
         mesh.setRxFilter(farFilter);
         Serial.println("Режим «стою далеко»: пакеты прямо от отправителя не слышу.");
     }
-    Serial.printf("Радио готово: %.1f МГц, %d дБм. Нажмите BOOT - отправить тестовый пакет.\n",
-                  mesh.config().frequencyMHz, mesh.config().txPowerDbm);
+    Serial.printf("Радио готово: %.1f МГц, SF%u, %d дБм. Нажмите BOOT - отправить тестовый пакет.\n",
+                  mesh.config().frequencyMHz, (unsigned)mesh.config().spreadingFactor,
+                  mesh.config().txPowerDbm);
+#if defined(ESP8266)
+    Serial.printf("ESP8266: радио SX1276, мощность на деле %d дБм, свободно памяти %u байт.\n",
+                  mesh.radio().actualPowerDbm(), (unsigned)ESP.getFreeHeap());
+#endif
 }
 
 void loop() {
@@ -261,7 +279,7 @@ void loop() {
         drawScreen();
     }
 
-    const bool button = digitalRead(kPinsT3S3.button);
+    const bool button = digitalRead(kPinsDefault.button);
     if (lastButton == HIGH && button == LOW) {
         sendTestPacket();
         delay(50);  // дребезг контактов

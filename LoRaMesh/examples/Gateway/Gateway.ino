@@ -26,9 +26,9 @@
 // Включается настройкой LEAF_FAR или тумблером (FAR_SWITCH_PIN) на ходу.
 //
 // LONG_RANGE - настройки для проверки дальности: см. такой же блок в
-// примере Leaf. Должен совпадать у шлюза и листа, иначе они не слышат
-// друг друга. Примеры Node, StandLeaf, StandNode - с обычными настройками
-// (LONG_RANGE = false).
+// примере Leaf. Должен совпадать у шлюза, листа и узла (пример Node),
+// иначе они не слышат друг друга. Примеры StandLeaf, StandNode - с обычными
+// настройками (LONG_RANGE = false).
 
 #include <LoRaMesh.h>
 #include <status_screen.h>
@@ -58,7 +58,11 @@ const int8_t TX_POWER_DBM = LONG_RANGE ? 14 : -9;  // 14 дБм = 25 мВт - р
 const bool LEAF_FAR = false;
 // Тумблер «лист далеко»: вывод - тумблер - GND. Замкнут - лист далеко,
 // разомкнут - рядом (если LEAF_FAR = false). -1 - вывод не трогать.
+#if defined(ESP8266)
+const int8_t FAR_SWITCH_PIN = -1;  // у ESP8266 свободных выводов мало - только LEAF_FAR
+#else
 const int8_t FAR_SWITCH_PIN = 41;  // ничего не подключено - тумблер «разомкнут»
+#endif
 
 Config makeConfig() {
     Config c;
@@ -84,7 +88,7 @@ AutoLink serverLink(wifiLink, usbLink, cfg);
 Gateway gateway(cfg, gwClock, mesh.node(), serverLink, uplink, parser);
 
 StatusScreen screen;
-StatusLed led(kPinsT3S3.led);
+StatusLed led(kPinsDefault.led, kPinsDefault.ledActiveLow);
 
 bool lastButton = HIGH;
 uint32_t lastStatsMs = 0;
@@ -304,7 +308,7 @@ void setup() {
     Serial.begin(115200);
     while (!Serial && millis() < 3000) {
     }
-    pinMode(kPinsT3S3.button, INPUT_PULLUP);
+    pinMode(kPinsDefault.button, INPUT_PULLUP);
     led.begin();
 
     Serial.println();
@@ -377,7 +381,7 @@ void loop() {
 
     readFarSwitch();
 
-    const bool button = digitalRead(kPinsT3S3.button);
+    const bool button = digitalRead(kPinsDefault.button);
     if (lastButton == HIGH && button == LOW) {
         sendTestPacket();
         delay(50);  // дребезг контактов
