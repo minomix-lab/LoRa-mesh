@@ -2,7 +2,8 @@
 // замеры и время от времени отправляет их в сеть, а потом снова спит.
 //
 // Плата LilyGo T3S3 SX1262. Монитор порта - скорость 115200.
-// Для показа замер раз в 10 с, отправка раз в 60 с. Датчиков нет -
+// Для показа замер раз в 10 с, отправка раз в 60 с (при LONG_RANGE -
+// раз в 5 и раз в 20 с, см. ниже). Датчиков нет -
 // значения выдуманные: температура 20-25 °C, влажность 40-60 %; иногда
 // «датчик влажности не ответил» - в пакет идёт отметка «нет значения».
 //
@@ -24,6 +25,16 @@
 // Светодиод: короткая вспышка - проснулся; две вспышки - замеры доставлены;
 // одна долгая (полсекунды) - сеанс не удался (никто не ответил, канал
 // занят, ошибка радио, нет пути к шлюзу).
+//
+// LONG_RANGE - проверка дальности (лист носят, шлюз стоит у компьютера):
+// мощность 14 дБм = 25 мВт - предел для полосы 868,7-869,2 МГц;
+// SF10 вместо SF7 - каждый пакет передаётся примерно вшестеро дольше, зато
+// приёмник разбирает сигнал на ~7,5 дБ слабее (дальность больше примерно
+// в 2-2,5 раза); окно ожидания ответа 2 с вместо 0,4 с - ответ шлюза тоже
+// идёт дольше. Отправка раз в 20 с: даже три попытки подряд (лист вне
+// зоны) занимают меньше 10 % эфира - это тоже требование для полосы.
+// На экране внизу - сколько сеансов удалось из скольких. Должен совпадать
+// с LONG_RANGE в примере Gateway.
 
 #include <LoRaMesh.h>
 #include <status_screen.h>
@@ -36,7 +47,10 @@ using namespace loramesh;
 
 // ---- Настройки этой платы ----
 const uint16_t DEVICE_ID = 1;    // у каждой платы свой: 1, 2, 3...
-const int8_t TX_POWER_DBM = -9;  // -9 - самая слабая (для проверки на столе); в сети - 14
+// Дальность: true - SF10 и 14 дБм (см. выше), false - обычные настройки:
+// SF7, -9 дБм для стола.
+const bool LONG_RANGE = true;
+const int8_t TX_POWER_DBM = LONG_RANGE ? 14 : -9;  // 14 дБм = 25 мВт - разрешённый предел
 const bool REAL_SLEEP = false;   // см. выше
 // Аккумулятор подключён к плате? false - заряд «неизвестен» (П-04).
 // Без аккумулятора, от USB, плата меряет на этом выводе случайное
@@ -62,8 +76,12 @@ Config makeConfig() {
     Config c;
     c.deviceId = DEVICE_ID;
     c.txPowerDbm = TX_POWER_DBM;
-    c.measurePeriodMs = 10000;  // T_зам для показа (по умолчанию 60 с)
-    c.sendPeriodMs = 60000;     // T_отпр для показа (по умолчанию 5 мин)
+    c.measurePeriodMs = LONG_RANGE ? 5000 : 10000;  // T_зам для показа (по умолчанию 60 с)
+    c.sendPeriodMs = LONG_RANGE ? 20000 : 60000;    // T_отпр для показа (по умолчанию 5 мин)
+    if (LONG_RANGE) {
+        c.spreadingFactor = 10;
+        c.ackWaitMs = 2000;
+    }
     if (HAVE_BATTERY) c.readBatteryMv = readBatteryMv;
     return c;
 }
@@ -78,6 +96,8 @@ StatusLed led(kPinsT3S3.led);
 RTC_DATA_ATTR int32_t lastValues[2] = {0, 0};
 RTC_DATA_ATTR uint16_t lastPresent = 0;  // 0 - замеров ещё не было
 RTC_DATA_ATTR int8_t lastSession = -1;   // -1 - сеансов ещё не было
+// Сколько сеансов с замерами было и сколько из них доставлено.
+RTC_DATA_ATTR uint32_t sessionsTried = 0, sessionsOk = 0;
 
 // Выдуманные датчики: значение медленно гуляет в своих пределах.
 // Номер пробуждения перемешивается, чтобы значения не повторялись.
@@ -165,7 +185,10 @@ void drawScreen(const char* status) {
     if (mv) screen.line(5, "заряд %u мВ", (unsigned)mv);
     else screen.line(5, "заряд неизвестен");
     screen.line(6, "%s", status);
-    screen.line(7, "сон %s", REAL_SLEEP ? "настоящий" : "понарошку");
+    if (sessionsTried > 0)
+        screen.line(7, "доставлено %lu из %lu", (unsigned long)sessionsOk, (unsigned long)sessionsTried);
+    else
+        screen.line(7, "сон %s", REAL_SLEEP ? "настоящий" : "понарошку");
     screen.show();
 }
 
@@ -284,6 +307,8 @@ void setup() {
                       (unsigned long)(leaf.config().measurePeriodMs / 1000),
                       (unsigned long)(leaf.config().sendPeriodMs / 1000),
                       REAL_SLEEP ? "настоящий" : "понарошку (USB не пропадает)");
+        Serial.printf("Радио: %.1f МГц, SF%u, %d дБм\n", leaf.config().frequencyMHz,
+                      (unsigned)leaf.config().spreadingFactor, leaf.config().txPowerDbm);
     }
 }
 
@@ -333,6 +358,10 @@ void loop() {
         const SessionResult r = leaf.runSession();
         Serial.printf("сеанс: %s\n", resultName(r));
         lastSession = static_cast<int8_t>(r);
+        if (r != SessionResult::NothingToSend && r != SessionResult::BatteryCritical) {
+            ++sessionsTried;
+            if (r == SessionResult::Delivered) ++sessionsOk;
+        }
         if (r == SessionResult::Delivered) led.blinkNow(2, 60, 150);  // доставлено
         else if (r != SessionResult::NothingToSend && r != SessionResult::BatteryCritical)
             led.blinkNow(1, 500);  // не удалось (при севшей батарее не мигаю - бережём заряд)

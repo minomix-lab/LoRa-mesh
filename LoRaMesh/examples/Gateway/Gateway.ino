@@ -24,6 +24,11 @@
 // передал сам, а только переданные дальше сетевым узлом. Так лист, узел и
 // шлюз могут лежать рядом, а путь всё равно «лист - узел - шлюз».
 // Включается настройкой LEAF_FAR или тумблером (FAR_SWITCH_PIN) на ходу.
+//
+// LONG_RANGE - настройки для проверки дальности: см. такой же блок в
+// примере Leaf. Должен совпадать у шлюза и листа, иначе они не слышат
+// друг друга. Примеры Node, StandLeaf, StandNode - с обычными настройками
+// (LONG_RANGE = false).
 
 #include <LoRaMesh.h>
 #include <status_screen.h>
@@ -45,7 +50,10 @@ using namespace loramesh;
 
 // ---- Настройки этой платы ----
 const uint16_t DEVICE_ID = 2;     // номер шлюза (у каждой платы свой)
-const int8_t TX_POWER_DBM = -9;   // -9 - самая слабая (для проверки на столе); в сети - 14
+// Дальность: true - SF10 и 14 дБм (как в примере Leaf), false - обычные
+// настройки: SF7, -9 дБм для стола.
+const bool LONG_RANGE = true;
+const int8_t TX_POWER_DBM = LONG_RANGE ? 14 : -9;  // 14 дБм = 25 мВт - разрешённый предел
 // Только для стола и стенда: true - «лист далеко» (см. выше). В сети - false.
 const bool LEAF_FAR = false;
 // Тумблер «лист далеко»: вывод - тумблер - GND. Замкнут - лист далеко,
@@ -56,6 +64,10 @@ Config makeConfig() {
     Config c;
     c.deviceId = DEVICE_ID;
     c.txPowerDbm = TX_POWER_DBM;
+    if (LONG_RANGE) {
+        c.spreadingFactor = 10;  // пакет вшестеро дольше, но слышен на ~7,5 дБ слабее
+        c.ackWaitMs = 2000;      // лист ждёт ответ дольше: ответ тоже идёт дольше
+    }
     return c;
 }
 
@@ -86,6 +98,7 @@ uint16_t lastDevice = 0, lastSeq = 0;
 uint8_t lastRelays = 0;  // сколько узлов передали последний пакет дальше по пути
 bool leafFar = LEAF_FAR;
 int16_t lastRssi = 0;
+float lastSnr = 0;
 
 void onPacket(const ReceivedPacket& p, void*) {
     const Header& h = p.header;
@@ -93,8 +106,8 @@ void onPacket(const ReceivedPacket& p, void*) {
         case RxResult::Queued:
         case RxResult::LastHop:
         case RxResult::QueueFull:
-            Serial.printf("принят пакет %u:%u (вид %u), RSSI %d\n", h.device, h.seq,
-                          static_cast<unsigned>(h.type), p.rssi);
+            Serial.printf("принят пакет %u:%u (вид %u), RSSI %d, SNR %.1f\n", h.device, h.seq,
+                          static_cast<unsigned>(h.type), p.rssi, p.snr);
             break;
         case RxResult::Duplicate:
             Serial.printf("повтор %u:%u, на сервер второй раз не отправляю\n", h.device, h.seq);
@@ -115,6 +128,7 @@ void onPacket(const ReceivedPacket& p, void*) {
         // соседям» их 0 с самого начала - они всегда напрямую).
         lastRelays = (h.hops != 0 && h.hops < cfg.initialHops) ? cfg.initialHops - h.hops : 0;
         lastRssi = p.rssi;
+        lastSnr = p.snr;
     }
     led.blink(1);  // экран здесь не трогаем: он обновится в loop()
 }
@@ -227,6 +241,7 @@ void drawScreen() {
         screen.line(6, "время: ещё не знаю");
     }
     if (leafFar) screen.line(7, "режим: лист далеко");
+    else if (haveLast) screen.line(7, "SNR %.1f дБ SF%u", lastSnr, (unsigned)cfg.spreadingFactor);
     else screen.line(7, "работает %lu:%02lu:%02lu", (unsigned long)(up / 3600),
                      (unsigned long)(up / 60 % 60), (unsigned long)(up % 60));
     screen.show();
@@ -331,8 +346,8 @@ void setup() {
         Serial.printf("Подключаюсь к Wi-Fi «%s», сервер %s\n", WIFI_SSID, SERVER_URL);
     else
         Serial.println("Wi-Fi не настроен (нет secrets.h) - связь с сервером по USB-кабелю.");
-    Serial.printf("Радио готово: %.1f МГц, %d дБм. Нажмите BOOT - отправить тестовый пакет.\n",
-                  cfg.frequencyMHz, cfg.txPowerDbm);
+    Serial.printf("Радио готово: %.1f МГц, SF%u, %d дБм. Нажмите BOOT - отправить тестовый пакет.\n",
+                  cfg.frequencyMHz, (unsigned)cfg.spreadingFactor, cfg.txPowerDbm);
 }
 
 void loop() {
