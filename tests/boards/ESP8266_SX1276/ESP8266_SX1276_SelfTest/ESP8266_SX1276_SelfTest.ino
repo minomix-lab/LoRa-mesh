@@ -435,7 +435,7 @@ void setup() {
         Serial.println("Выводы для скетчей (сравните с kPinsEsp8266Sx1276 в config.h):");
         Serial.printf("  NSS %d, RST %d, DIO0 %d  (-1 - не найден)\n", foundNss, foundRst, foundDio0);
         // Главное - NSS. RST и DIO0 библиотеке желательны, но не обязательны.
-        if (foundNss == 15 && (foundRst == 4 || foundRst < 0) && (foundDio0 == 5 || foundDio0 < 0))
+        if (foundNss == 15 && (foundRst == 5 || foundRst < 0) && (foundDio0 == 4 || foundDio0 < 0))
             Serial.println("  совпадают с выводами библиотеки по умолчанию - ничего менять не нужно");
         else
             Serial.println("  ОТЛИЧАЮТСЯ от выводов библиотеки - отправьте этот текст Claude");
@@ -445,7 +445,7 @@ void setup() {
         if (foundDio0 == 0 || foundDio0 == 2 || foundRst == 0 || foundRst == 2) {
             Serial.println("  ВНИМАНИЕ: модуль подключён к D3 (GPIO0) или D4 (GPIO2) - плата может");
             Serial.println("  не запускаться после сброса, кнопка и светодиод в примерах мешают.");
-            Serial.println("  Перенесите этот провод на D1 (GPIO5) - тогда менять код не нужно.");
+            Serial.println("  Перенесите DIO0 на D2 (GPIO4), RST - на D1 (GPIO5): так ждёт библиотека.");
         }
     }
     Serial.println(failCount == 0 ? "ПЛАТА В ПОРЯДКЕ" : "ЕСТЬ ОШИБКИ - отправьте этот текст Claude");
