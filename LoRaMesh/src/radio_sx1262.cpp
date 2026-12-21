@@ -62,7 +62,11 @@ int16_t RadioSx1262::startChip(float tcxoVolts) {
 
 bool RadioSx1262::begin() {
     lastError_ = 0;
+#if defined(ESP8266)
+    SPI.begin();  // у ESP8266 шина SPI только на своих выводах: 14, 12, 13
+#else
     SPI.begin(pins_.sck, pins_.miso, pins_.mosi, pins_.cs);
+#endif
     int16_t st = startChip(pins_.tcxoVolts);
     if (st != RADIOLIB_ERR_NONE && pins_.tcxoVolts > 0) {
         // На части модулей вместо управляемого кварца (TCXO) обычный -

@@ -18,6 +18,7 @@
 #include "platform.h"
 #include "platform_esp.h"  // только на плате
 #include "radio_sx1262.h"  // только на плате
+#include "radio_sx1276.h"  // только на плате
 #include "gateway_net.h"   // только на плате
 #include "leaf.h"
 #include "leaf_state.h"
@@ -28,10 +29,18 @@
 
 namespace loramesh {
 
+// Радио платы, под которую собирается скетч: у ESP8266 - SX1276 (модули
+// RFM95W, Ra-01H), иначе - SX1262 (LilyGo T3S3). Выводы - kPinsDefault.
+#if defined(ESP8266)
+using MeshRadio = RadioSx1276;
+#else
+using MeshRadio = RadioSx1262;
+#endif
+
 class LoRaMesh {
 public:
     // cfg - настройки (копируются), pins - выводы платы.
-    explicit LoRaMesh(const Config& cfg, const BoardPins& pins = kPinsT3S3);
+    explicit LoRaMesh(const Config& cfg, const BoardPins& pins = kPinsDefault);
 
     // Включить радио и начать работу. false - радио не отвечает,
     // код ошибки - radioError().
@@ -68,11 +77,11 @@ public:
 
     const Config& config() const { return cfg_; }
     Node& node() { return node_; }
-    RadioSx1262& radio() { return radio_; }
+    MeshRadio& radio() { return radio_; }
 
 private:
     Config cfg_;
-    RadioSx1262 radio_;
+    MeshRadio radio_;
     EspClock clock_;
     Node node_;
 };
@@ -95,7 +104,7 @@ private:
 // работы от батареи и замера тока - настоящий.
 class LoRaMeshLeaf {
 public:
-    explicit LoRaMeshLeaf(const Config& cfg, const BoardPins& pins = kPinsT3S3);
+    explicit LoRaMeshLeaf(const Config& cfg, const BoardPins& pins = kPinsDefault);
 
     // Пробуждение: причина запуска, часы платы, память во сне, заряд.
     // Запускает слежку «не уснул за t_пред» (П-05).
@@ -141,7 +150,7 @@ public:
 private:
     Config cfg_;
     const BoardPins& pins_;
-    RadioSx1262 radio_;
+    MeshRadio radio_;
     EspClock clock_;
     RtcStorage storage_;
     Leaf leaf_;

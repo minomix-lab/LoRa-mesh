@@ -29,6 +29,16 @@ namespace loramesh {
 constexpr int8_t kOledSdaT3S3 = 18;
 constexpr int8_t kOledSclT3S3 = 17;
 constexpr uint8_t kOledAddress = 0x3C;
+// Выводы экрана по умолчанию для платы, под которую собирается скетч. У
+// ESP8266 с SX1276 экрана обычно нет: -1 - begin() сразу отвечает «экрана
+// нет», а скетч работает без картинки. Если экран есть - begin(SDA, SCL).
+#if defined(ESP8266)
+constexpr int8_t kOledSdaDefault = -1;
+constexpr int8_t kOledSclDefault = -1;
+#else
+constexpr int8_t kOledSdaDefault = kOledSdaT3S3;
+constexpr int8_t kOledSclDefault = kOledSclT3S3;
+#endif
 
 class StatusScreen {
 public:
@@ -37,7 +47,7 @@ public:
 
     // Запустить шину I2C и экран. false - экран не ответил: тогда все
     // остальные вызовы ничего не делают, скетч работает дальше без экрана.
-    bool begin(int8_t sda = kOledSdaT3S3, int8_t scl = kOledSclT3S3,
+    bool begin(int8_t sda = kOledSdaDefault, int8_t scl = kOledSclDefault,
                uint8_t address = kOledAddress);
     bool present() const { return present_; }
 
@@ -70,7 +80,8 @@ private:
 
 class StatusLed {
 public:
-    explicit StatusLed(int8_t pin) : pin_(pin) {}
+    // activeLow - светодиод горит, когда на выводе 0 (у ESP8266 на GPIO2).
+    explicit StatusLed(int8_t pin, bool activeLow = false) : pin_(pin), activeLow_(activeLow) {}
     void begin();
 
     // Мигнуть times раз (горит onMs, пауза offMs), не останавливая
@@ -84,6 +95,7 @@ public:
 
 private:
     int8_t pin_;
+    bool activeLow_;
     uint8_t steps_ = 0;  // сколько переключений осталось
     uint16_t onMs_ = 0, offMs_ = 0;
     uint32_t nextMs_ = 0;

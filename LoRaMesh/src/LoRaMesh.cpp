@@ -2,10 +2,6 @@
 
 #include "LoRaMesh.h"
 
-#ifndef RTC_DATA_ATTR
-#define RTC_DATA_ATTR  // не ESP32: обычная память
-#endif
-
 namespace loramesh {
 
 LoRaMesh::LoRaMesh(const Config& cfg, const BoardPins& pins)
@@ -27,19 +23,17 @@ void LoRaMesh::loop() {
 
 // --- Лист со сном ---
 
-namespace {
-RTC_DATA_ATTR uint32_t gWakeCount = 0;  // переживает глубокий сон
-}  // namespace
-
 LoRaMeshLeaf::LoRaMeshLeaf(const Config& cfg, const BoardPins& pins)
     : cfg_(cfg), pins_(pins), radio_(pins, cfg_), leaf_(cfg_, clock_, radio_, storage_) {}
 
-uint32_t LoRaMeshLeaf::wakeCount() const { return gWakeCount; }
+uint32_t LoRaMeshLeaf::wakeCount() const { return espWakeCount(); }
 
 LeafState::LoadResult LoRaMeshLeaf::begin() {
+    // ESP8266: длинный сон идёт частями - если не доспали, снова уснуть.
+    if (!fakeWoke_) espContinueLongSleep();
     reason_ = fakeWoke_ ? ResetReason::DeepSleep : espResetReason();
-    if (reason_ != ResetReason::DeepSleep) gWakeCount = 0;
-    ++gWakeCount;
+    // Счётчик пробуждений переживает сон (память часов), но не включение.
+    espSetWakeCount(reason_ == ResetReason::DeepSleep ? espWakeCount() + 1 : 1);
     espReleaseHold(pins_.cs);
     espStartSleepWarning(cfg_.sleepWarnMs);  // П-05
     bool exact = false;
