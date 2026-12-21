@@ -834,7 +834,9 @@ struct CmdNet {
     DownlinkParser* parser;
     Gateway* gw;
 
-    explicit CmdNet(bool withNode, uint32_t seed_ = 0) : seed(seed_) {
+    explicit CmdNet(bool withNode, uint32_t seed_ = 0, uint32_t ackWaitMs = Config().ackWaitMs)
+        : seed(seed_) {
+        leafCfg.ackWaitMs = cfg1.ackWaitMs = cfg2.ackWaitMs = ackWaitMs;
         leafCfg.deviceId = kLeafId;
         cfg1.deviceId = 1;
         cfg2.deviceId = 2;
@@ -1018,6 +1020,33 @@ void test_net_leaf_gateway_direct() {
     TEST_ASSERT_EQUAL(0, net.gwNode->mailbox().pending(kLeafId));
 }
 
+// Настройки для проверки дальности (примеры Leaf и Gateway, LONG_RANGE):
+// передачи примерно вшестеро дольше (SF10), окно ответа t_отв = 2 с.
+// Лист - шлюз напрямую: замеры доходят, команда выполняется ровно один
+// раз, результат приходит на сервер - при разных случайных паузах.
+void test_net_long_range_sf10() {
+    FakeMedium::airScale = 6;
+    for (uint32_t seed = 1; seed <= 10; ++seed) {
+        CmdNet net(false, seed, 2000);
+        int calls = 0;
+        net.leaf->onCommand([](const Command&, CommandReply&, void* ctx) {
+            ++*static_cast<int*>(ctx);
+            return true;
+        }, &calls);
+        net.run(5000);
+        TEST_ASSERT_TRUE(net.session(100) == SessionResult::Delivered);
+        TEST_ASSERT_TRUE(net.gwNode->mailbox().isNeighbor(kLeafId));
+        net.server.add(kLeafId, 5, 90);
+        net.run(6000);
+        TEST_ASSERT_EQUAL(1, net.gwNode->mailbox().pending(kLeafId));
+        TEST_ASSERT_TRUE(net.session(400) == SessionResult::Delivered);
+        TEST_ASSERT_EQUAL(1, calls);
+        TEST_ASSERT_EQUAL(1, net.server.results.n);
+        TEST_ASSERT_EQUAL(0, net.leaf->stats().retries);  // ответ успел с первой попытки
+    }
+    FakeMedium::airScale = 1;
+}
+
 // Команда самому шлюзу: выполнена, её результат уходит на сервер (Н-01).
 void test_net_command_to_gateway() {
     CmdNet net(true);
@@ -1155,6 +1184,7 @@ int main() {
     RUN_TEST(test_net_repeat_command);
     RUN_TEST(test_net_absent_device);
     RUN_TEST(test_net_leaf_gateway_direct);
+    RUN_TEST(test_net_long_range_sf10);
     RUN_TEST(test_net_command_to_gateway);
     RUN_TEST(test_net_broadcast);
     RUN_TEST(test_net_gateway_reboot_loses_mailbox);

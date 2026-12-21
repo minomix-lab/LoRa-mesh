@@ -64,7 +64,12 @@ public:
     bool hears(int to, int from) const { return rssi_[to][from] != kNoLink; }
 
     // Время в эфире: как у SF7 125 кГц, грубо - 30 мс + 1,6 мс на байт.
-    static uint32_t airTimeMs(size_t len) { return 30 + static_cast<uint32_t>(len) * 16 / 10; }
+    // airScale - во сколько раз дольше (6 - примерно SF10 для дальности);
+    // проверка, поменявшая его, возвращает 1.
+    static inline uint32_t airScale = 1;
+    static uint32_t airTimeMs(size_t len) {
+        return (30 + static_cast<uint32_t>(len) * 16 / 10) * airScale;
+    }
 
     void attach(int id, FakeRadio* r) { radios_[id] = r; }
     FakeTime& time() { return t_; }
