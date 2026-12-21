@@ -25,7 +25,9 @@ public:
 class RtcStorage : public IStorage {
 public:
 #if defined(ESP8266)
-    static constexpr size_t kCapacity = 504;   // байт: 512 минус заголовок блока
+    // 512 байт пользовательской RTC-памяти ESP8266: 24 байта - служебные
+    // (счётчик пробуждений, часы, остаток длинного сна), 8 - заголовок блока.
+    static constexpr size_t kCapacity = 480;
 #else
     static constexpr size_t kCapacity = 2048;  // байт из 8 КБ памяти часов ESP32
 #endif
@@ -53,6 +55,18 @@ void espSetUnixTime(uint32_t unixSec);
 [[noreturn]] void espDeepSleep(uint32_t ms, int8_t holdPin);
 // Отпустить вывод, удержанный во сне (звать после пробуждения до работы с радио).
 void espReleaseHold(int8_t pin);
+
+// ESP8266 спит не дольше ~3,5 ч за раз (предел таймера, ESP.deepSleepMax()).
+// Более длинный сон espDeepSleep делит на части и помнит остаток; эту функцию
+// надо вызвать первой после пробуждения: если от сна остался остаток, плата
+// сразу засыпает снова (не возвращается). На ESP32 ничего не делает.
+// Для пробуждения ESP8266 вывод GPIO16 (D0) соединяют перемычкой с RST.
+void espContinueLongSleep();
+
+// Счётчик пробуждений, который переживает глубокий сон (на ESP32 - в памяти
+// часов, на ESP8266 - в служебной части RTC-памяти).
+uint32_t espWakeCount();
+void espSetWakeCount(uint32_t n);
 
 // Предупреждение «не уснул вовремя» (П-05): через ms миллисекунд после
 // вызова напечатать предупреждение, если до этого не позвали

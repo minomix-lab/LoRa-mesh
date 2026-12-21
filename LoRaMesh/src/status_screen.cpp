@@ -252,6 +252,8 @@ constexpr size_t kChunk = 16;
 
 bool StatusScreen::begin(int8_t sda, int8_t scl, uint8_t address) {
     address_ = address;
+    present_ = false;
+    if (sda < 0 || scl < 0) return false;  // экрана на плате нет
     Wire.begin(sda, scl);
     Wire.setClock(400000);  // быстрый режим I2C: весь экран за ~25 мс
     Wire.beginTransmission(address_);
@@ -358,7 +360,7 @@ void StatusLed::begin() {
 
 void StatusLed::set(bool on) {
     lit_ = on;
-    if (pin_ >= 0) digitalWrite(pin_, on ? HIGH : LOW);
+    if (pin_ >= 0) digitalWrite(pin_, on != activeLow_ ? HIGH : LOW);
 }
 
 void StatusLed::blink(uint8_t times, uint16_t onMs, uint16_t offMs) {
