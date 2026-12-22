@@ -94,6 +94,8 @@ def fill(text, run, parts, note):
             said.append(f"{port} {label}: {len(lines)} строк - «{empty[1]}»")
         elif blocks:
             said.append(f"{port} {label}: НЕ ВСТАВЛЕН, блок «{blocks[0][1]}» уже заполнен")
+        elif port == "сервер":
+            said.append("сервер: пропущен, в этой проверке нет блока заглушки")
         else:
             block = f"Монитор порта {port} ({label}):\n```text\n{new}```\n\n"
             at = body.find("Что заметили:")

@@ -66,6 +66,12 @@ class LogsTest(unittest.TestCase):
         self.assertIn("COM9 (gateway):\n```text\ng\n```\n\nЧто заметили:", text)
         self.assertIn("Дата и компьютер: сегодня\n", text)
 
+    def test_server_skipped_when_check_has_no_block(self):
+        page = PAGE.replace("Окно заглушки", "Монитор порта шлюза")
+        text, said = lc.fill(page, "Первый прогон", {("сервер", "сервер"): ["s"]}, "x")
+        self.assertNotIn("```text\ns\n", text)
+        self.assertIn("пропущен", said[0])
+
     def test_second_run_is_created_empty(self):
         text, _ = lc.fill(PAGE, "Прогон 2", {("COM8", "leaf"): ["l"]}, "x")
         self.assertTrue(text.startswith(PAGE.rstrip("\n")))
