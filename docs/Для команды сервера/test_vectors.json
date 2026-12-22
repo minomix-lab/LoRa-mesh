@@ -1,0 +1,205 @@
+{
+ "measurements": [
+  {
+   "name": "обычный пакет: два замера, точное время",
+   "hex": "01 02 05 00 2C 01 34 C8 A0 F8 28 6B 06 02 02 01 29 09 2E 09 40 25 26",
+   "base64": "AQIFACwBNMig+ChrBgICASkJLglAJSY=",
+   "decoded": {
+    "header": {
+     "net": 1,
+     "type": 2,
+     "role": 0,
+     "device": 5,
+     "seq": 300,
+     "hops": 4,
+     "flags": 48
+    },
+    "battery": 200,
+    "first_time": 1797847200,
+    "period": 60,
+    "samples": 2,
+    "sensors": [
+     {
+      "code": 1,
+      "name": "температура",
+      "unit": "°C",
+      "values": [
+       23.45,
+       23.5
+      ]
+     },
+     {
+      "code": 64,
+      "name": "влажность почвы",
+      "unit": "%",
+      "values": [
+       37.0,
+       38.0
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "время неточное: первый замер был 120 с назад; батарея садится",
+   "hex": "01 02 05 00 2D 01 54 1E 78 00 00 00 01 02 02 01 DA FD DF FD 02 D7 11 FF FF",
+   "base64": "AQIFAC0BVB54AAAAAQICAdr93/0C1xH//w==",
+   "decoded": {
+    "header": {
+     "net": 1,
+     "type": 2,
+     "role": 0,
+     "device": 5,
+     "seq": 301,
+     "hops": 4,
+     "flags": 80
+    },
+    "battery": 30,
+    "first_time": 120,
+    "period": 10,
+    "samples": 2,
+    "sensors": [
+     {
+      "code": 1,
+      "name": "температура",
+      "unit": "°C",
+      "values": [
+       -5.5,
+       -5.45
+      ]
+     },
+     {
+      "code": 2,
+      "name": "влажность",
+      "unit": "%",
+      "values": [
+       45.67,
+       null
+      ]
+     }
+    ]
+   }
+  }
+ ],
+ "results": [
+  {
+   "name": "команда 17 выполнена",
+   "hex": "01 05 05 00 2E 01 14 11 00 00 00",
+   "base64": "AQUFAC4BFBEAAAA=",
+   "decoded": {
+    "header": {
+     "net": 1,
+     "type": 5,
+     "role": 0,
+     "device": 5,
+     "seq": 302,
+     "hops": 4,
+     "flags": 16
+    },
+    "id": 17,
+    "status": 0,
+    "data": ""
+   }
+  },
+  {
+   "name": "команда 18: неверное значение",
+   "hex": "01 05 05 00 2F 01 14 12 00 02 00",
+   "base64": "AQUFAC8BFBIAAgA=",
+   "decoded": {
+    "header": {
+     "net": 1,
+     "type": 5,
+     "role": 0,
+     "device": 5,
+     "seq": 303,
+     "hops": 4,
+     "flags": 16
+    },
+    "id": 18,
+    "status": 2,
+    "data": ""
+   }
+  },
+  {
+   "name": "состояние устройства в ответ на команду 19",
+   "hex": "01 05 05 00 30 01 14 13 00 00 1C 01 00 50 0F 80 51 01 00 02 00 20 01 00 00 03 00 00 00 04 00 3C 00 00 00 2C 01 00 00",
+   "base64": "AQUFADABFBMAABwBAFAPgFEBAAIAIAEAAAMAAAAEADwAAAAsAQAA",
+   "decoded": {
+    "header": {
+     "net": 1,
+     "type": 5,
+     "role": 0,
+     "device": 5,
+     "seq": 304,
+     "hops": 4,
+     "flags": 16
+    },
+    "id": 19,
+    "status": 0,
+    "data": "01 00 50 0f 80 51 01 00 02 00 20 01 00 00 03 00 00 00 04 00 3c 00 00 00 2c 01 00 00"
+   }
+  }
+ ],
+ "commands": [
+  {
+   "name": "период замеров 600 с",
+   "device": 5,
+   "command_id": 17,
+   "packet_seq": 7,
+   "hops": 4,
+   "ttl_min": 30,
+   "hex": "01 24 00 00 07 00 04 05 00 11 00 1E 01 02 58 02",
+   "base64": "ASQAAAcABAUAEQAeAQJYAg=="
+  },
+  {
+   "name": "период отправки 300 с",
+   "device": 5,
+   "command_id": 18,
+   "packet_seq": 8,
+   "hops": 4,
+   "ttl_min": 30,
+   "hex": "01 24 00 00 08 00 04 05 00 12 00 1E 02 02 2C 01",
+   "base64": "ASQAAAgABAUAEgAeAgIsAQ=="
+  },
+  {
+   "name": "выключить датчик 64",
+   "device": 5,
+   "command_id": 20,
+   "packet_seq": 9,
+   "hops": 4,
+   "ttl_min": 30,
+   "hex": "01 24 00 00 09 00 04 05 00 14 00 1E 03 02 40 00",
+   "base64": "ASQAAAkABAUAFAAeAwJAAA=="
+  },
+  {
+   "name": "опросить сейчас",
+   "device": 5,
+   "command_id": 21,
+   "packet_seq": 10,
+   "hops": 4,
+   "ttl_min": 30,
+   "hex": "01 24 00 00 0A 00 04 05 00 15 00 1E 04 00",
+   "base64": "ASQAAAoABAUAFQAeBAA="
+  },
+  {
+   "name": "прислать состояние",
+   "device": 5,
+   "command_id": 19,
+   "packet_seq": 11,
+   "hops": 4,
+   "ttl_min": 30,
+   "hex": "01 24 00 00 0B 00 04 05 00 13 00 1E 05 00",
+   "base64": "ASQAAAsABAUAEwAeBQA="
+  },
+  {
+   "name": "перезагрузиться",
+   "device": 5,
+   "command_id": 22,
+   "packet_seq": 12,
+   "hops": 4,
+   "ttl_min": 30,
+   "hex": "01 24 00 00 0C 00 04 05 00 16 00 1E 06 00",
+   "base64": "ASQAAAwABAUAFgAeBgA="
+  }
+ ]
+}
