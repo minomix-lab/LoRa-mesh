@@ -24,22 +24,35 @@ constexpr uint8_t kChipBmp = 0x58;
 
 uint16_t u16(const uint8_t* b) { return static_cast<uint16_t>(b[0] | (b[1] << 8)); }
 int16_t s16(const uint8_t* b) { return static_cast<int16_t>(u16(b)); }
+
+// Шина датчика. Выводы экрана T3S3 (18 и 17) - общая с экраном Wire; любые
+// другие выводы - вторая шина Wire1, если она есть у чипа (у ESP32-S3 есть).
+TwoWire& bus(int8_t sda, int8_t scl) {
+#if defined(ESP32) && SOC_I2C_NUM > 1
+    if (sda != 18 || scl != 17) return Wire1;
+#endif
+    (void)sda;
+    (void)scl;
+    return Wire;
+}
 }  // namespace
 
 bool Bme280::readRegs(uint8_t reg, uint8_t* buf, uint8_t len) {
-    Wire.beginTransmission(addr_);
-    Wire.write(reg);
-    if (Wire.endTransmission(false) != 0) return false;
-    if (Wire.requestFrom(addr_, len) != len) return false;
-    for (uint8_t i = 0; i < len; i++) buf[i] = static_cast<uint8_t>(Wire.read());
+    TwoWire& wire = bus(sda_, scl_);
+    wire.beginTransmission(addr_);
+    wire.write(reg);
+    if (wire.endTransmission(false) != 0) return false;
+    if (wire.requestFrom(addr_, len) != len) return false;
+    for (uint8_t i = 0; i < len; i++) buf[i] = static_cast<uint8_t>(wire.read());
     return true;
 }
 
 bool Bme280::writeReg(uint8_t reg, uint8_t value) {
-    Wire.beginTransmission(addr_);
-    Wire.write(reg);
-    Wire.write(value);
-    return Wire.endTransmission() == 0;
+    TwoWire& wire = bus(sda_, scl_);
+    wire.beginTransmission(addr_);
+    wire.write(reg);
+    wire.write(value);
+    return wire.endTransmission() == 0;
 }
 
 bool Bme280::probe(uint8_t addr) {
@@ -82,7 +95,7 @@ bool Bme280::begin(int8_t sda, int8_t scl) {
     sda_ = sda;
     scl_ = scl;
     present_ = false;
-    Wire.begin(sda, scl);  // если экран уже запустил шину - ничего не меняет
+    bus(sda, scl).begin(sda, scl);  // если шина уже запущена - ничего не меняет
     if (!probe(0x76) && !probe(0x77)) {
         chipId_ = 0;
         return false;

@@ -4,7 +4,7 @@
 // Датчики (любой можно не подключать - тогда в пакет идёт отметка
 // «нет значения», а на сервере пустая клетка; так видно правило В-19):
 //  - BME280 (температура, влажность, давление) или BMP280 (без влажности)
-//    на шине I2C вместе с экраном: SDA - вывод 18, SCL - вывод 17,
+//    на своей шине I2C: SDA - вывод 40 (AIR_SDA), SCL - вывод 39 (AIR_SCL),
 //    VCC - 3V3, GND - GND;
 //  - ёмкостный датчик влажности почвы (Capacitive Soil Moisture Sensor
 //    v1.2): AOUT - вывод SOIL_PIN, VCC - 3V3, GND - GND.
@@ -42,6 +42,9 @@ const bool REAL_SLEEP = false;   // см. выше
 const bool HAVE_BATTERY = false;
 // Датчик почвы: вывод и калибровка (см. выше). -1 - датчика почвы нет.
 const int8_t SOIL_PIN = 16;
+// Датчик BME280/BMP280: выводы экрана (18, 17) на гребёнку не выведены.
+const int8_t AIR_SDA = 40;
+const int8_t AIR_SCL = 39;
 const uint16_t SOIL_DRY_MV = 2500;  // в воздухе
 const uint16_t SOIL_WET_MV = 1100;  // в воде
 // Экран тратит ток: пока он показывает картинку, это несколько мА, и при
@@ -330,7 +333,7 @@ void setup() {
                       REAL_SLEEP ? "настоящий" : "понарошку (USB не пропадает)");
     }
     // Датчик ищем при каждом запуске (после настоящего сна плата начинает с setup).
-    if (env.begin()) {
+    if (env.begin(AIR_SDA, AIR_SCL)) {
         if (esp_reset_reason() != ESP_RST_DEEPSLEEP)
             Serial.printf("датчик воздуха: %s, адрес 0x%02X\n", env.name(), env.address());
     } else {
