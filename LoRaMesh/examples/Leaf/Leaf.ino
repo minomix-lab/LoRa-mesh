@@ -56,6 +56,8 @@ const bool REAL_SLEEP = false;   // см. выше
 const bool HAVE_BATTERY = false;
 // Иногда (примерно раз в 8 замеров) датчик влажности «не отвечает» (В-19).
 const bool SIMULATE_SENSOR_FAILURE = true;
+// Как часто отправлять при kLongRange = false («стол»), секунды.
+const uint32_t TABLE_SEND_S = 60;
 // Экран тратит ток: пока он показывает картинку, это несколько мА, и при
 // настоящем сне тоже - картинка остаётся, экран продолжает её рисовать.
 // Для замера тока во сне поставьте false: экран будет погашен (уснёт).
@@ -79,7 +81,7 @@ Config makeConfig() {
     c.deviceId = DEVICE_ID;
     applyRange(c);
     c.measurePeriodMs = 10000;  // T_зам для показа (по умолчанию 60 с, меньше 10 с нельзя)
-    c.sendPeriodMs = kLongRange ? 20000 : 60000;    // T_отпр для показа (по умолчанию 5 мин)
+    c.sendPeriodMs = kLongRange ? 20000 : TABLE_SEND_S * 1000;  // T_отпр для показа (по умолчанию 5 мин)
     if (HAVE_BATTERY) c.readBatteryMv = readBatteryMv;
     return c;
 }
