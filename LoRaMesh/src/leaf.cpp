@@ -239,6 +239,7 @@ bool Leaf::startSession() {
     resultTx_ = false;
     waitMore_ = false;
     endResult_ = SessionResult::Running;
+    packetsDone_ = 0;
     ++stats_.sessions;
     result_ = SessionResult::Running;
     phase_ = Phase::Build;
@@ -416,6 +417,10 @@ bool Leaf::checkAck(const uint8_t* buf, size_t len) {
         state_.addSent(static_cast<uint32_t>(packetSamples_));
         stats_.measurementsSent += static_cast<uint32_t>(packetSamples_);
         notify(LeafEvent::Acked, seq_);
+        // В-21: накопленное без шлюза отдаётся порциями по N_порц пакетов.
+        if (cfg_.keepWithoutGateway && cfg_.backlogPackets != 0 &&
+            ++packetsDone_ >= cfg_.backlogPackets)
+            endResult_ = SessionResult::Delivered;
     }
     takeCommands(buf, len);  // Н-02: команды из почтового ящика соседа
     // Доставленные замеры и выполненные команды - сразу в память во сне:
