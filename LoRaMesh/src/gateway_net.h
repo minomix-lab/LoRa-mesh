@@ -33,7 +33,10 @@ public:
     // Сколько миллисекунд Wi-Fi уже нет (0 - есть).
     uint32_t downForMs() const;
 
-    static constexpr uint16_t kTimeoutMs = 3000;  // ожидание сервера
+    static constexpr uint16_t kTimeoutMs = 3000;  // ожидание ответа сервера
+    // Ожидание соединения: сервер выключен - шлюз «глохнет» не дольше
+    // этого (В-23). У ESP8266 отдельного срока нет, там действует kTimeoutMs.
+    static constexpr int32_t kConnectMs = 1000;
 
 private:
     void rememberDate(const String& date);

@@ -172,8 +172,12 @@ public:
     uint32_t unixTime();
     bool hasTime() { return time_.exact(); }
     Timekeeper& time() { return time_; }
-    // Есть ли путь к шлюзу: узел сам шлюз или за последние T_мая слышал маяк.
+    // Есть ли путь к шлюзу: узел сам шлюз (и сервер у него на связи) или за
+    // последние T_мая слышал маяк.
     bool hasGatewayPath();
+    // Шлюз сообщает узлу, есть ли связь с сервером: без неё листы получают
+    // ответ «пути нет» (Р-08).
+    void setServerReachable(bool ok) { serverReachable_ = ok; }
 
     const Stats& stats() const { return stats_; }
     const Forwarder::Stats& forwardStats() const { return fwd_.stats(); }
@@ -229,6 +233,7 @@ private:
     uint32_t timeRequestAtMs_ = 0;
     uint16_t timeRequestSeq_ = 0;      // номер нашего запроса (ответ - на него)
     bool heardBeacon_ = false;
+    bool serverReachable_ = true;      // только для роли «шлюз»
     uint32_t lastBeaconMs_ = 0;
     PendingAck pending_[kPendingAcks] = {};
     PacketHandler handler_ = nullptr;

@@ -194,6 +194,12 @@ void onGateway(GatewayEvent e, int32_t d, void*) {
         case GatewayEvent::BeaconSent:
             Serial.printf("разослал маяк времени %ld\n", (long)d);
             break;
+        case GatewayEvent::ServerLost:
+            Serial.printf("Сервера нет уже %ld с: листам отвечаю «пути нет», маяк не шлю.\n", (long)d);
+            break;
+        case GatewayEvent::ServerBack:
+            Serial.println("Сервер снова на связи.");
+            break;
         case GatewayEvent::TimeSet:
             Serial.printf("узнал точное время: %ld (UNIX)\n", (long)d);
             break;

@@ -364,11 +364,11 @@ void test_restart_notice() {
     b.run(10);
     TEST_ASSERT_EQUAL(1, b.server.gets);
     TEST_ASSERT_EQUAL_STRING("/downlink?gateway=1&restarted=1", b.server.lastQuery);
-    b.run(Config().pollPeriodMs);
+    b.run(Config().retryMinMs);
     TEST_ASSERT_EQUAL(2, b.server.gets);
     TEST_ASSERT_EQUAL_STRING("/downlink?gateway=1&restarted=1", b.server.lastQuery);
     b.server.downlinkCode = 200;
-    b.run(Config().pollPeriodMs);
+    b.run(2 * Config().retryMinMs);
     TEST_ASSERT_EQUAL(3, b.server.gets);
     TEST_ASSERT_EQUAL_STRING("/downlink?gateway=1&restarted=1", b.server.lastQuery);
     b.run(Config().pollPeriodMs);
@@ -378,6 +378,76 @@ void test_restart_notice() {
     b.run(10);
     TEST_ASSERT_EQUAL(5, b.server.gets);
     TEST_ASSERT_EQUAL_STRING("/downlink?gateway=1&restarted=1", b.server.lastQuery);
+}
+
+// Р-08: сервера нет дольше t_зад - «пути нет» и без маяка; ответил - снова
+// шлюз, пропущенный маяк уходит. Короткий сбой ничего не меняет.
+void test_no_server_no_path() {
+    for (int kind = 0; kind < 2; ++kind) {  // нет Wi-Fi; Wi-Fi есть, сервер молчит
+        Bench b;
+        b.run(100);
+        const auto broken = [&](bool on) {
+            if (kind == 0) b.server.online = !on;
+            else b.server.downlinkCode = on ? -1 : 200;
+        };
+        broken(true);
+        b.run(Config().pollPeriodMs + 10000);
+        broken(false);
+        b.run(Config().retryMaxMs);
+        TEST_ASSERT_TRUE(b.gw->serverAvailable());  // сбой короче t_зад
+
+        broken(true);
+        b.run(Config().pollPeriodMs + Config().roleSwitchDelayMs + 100);
+        TEST_ASSERT_FALSE(b.gw->serverAvailable());
+        TEST_ASSERT_FALSE(b.gwNode->hasGatewayPath());
+        b.gw->setUnixTime(1798000000);  // время есть (NTP), но маяка нет
+        b.run(3000);
+        TEST_ASSERT_EQUAL(0, b.gw->stats().beacons);
+
+        broken(false);
+        b.run(Config().retryMaxMs);
+        TEST_ASSERT_TRUE(b.gw->serverAvailable());
+        TEST_ASSERT_TRUE(b.gwNode->hasGatewayPath());
+        TEST_ASSERT_EQUAL(1, b.gw->stats().beacons);
+    }
+}
+
+// В-23: сервер молчит - опросы через 1, 2, 4... 60 с, а не каждые T_опр;
+// ответил - снова обычный период.
+void test_poll_backoff() {
+    Bench b;
+    b.server.downlinkCode = -1;
+    b.run(10);
+    TEST_ASSERT_EQUAL(1, b.server.gets);
+    b.run(1000);
+    TEST_ASSERT_EQUAL(2, b.server.gets);
+    b.run(2000);
+    TEST_ASSERT_EQUAL(3, b.server.gets);
+    b.run(4000);
+    TEST_ASSERT_EQUAL(4, b.server.gets);
+    b.run(600000);  // 8, 16, 32, дальше раз в минуту
+    TEST_ASSERT_TRUE(b.server.gets >= 15 && b.server.gets <= 17);
+    b.server.downlinkCode = 200;
+    b.run(Config().retryMaxMs);
+    const int n = b.server.gets;
+    b.run(Config().pollPeriodMs * 2);
+    TEST_ASSERT_TRUE(b.server.gets >= n + 1 && b.server.gets <= n + 2);
+}
+
+// Т-10: пакет принят до того, как шлюз узнал время, - время приёма
+// дописывается, когда оно стало известно.
+void test_early_packet_gets_time() {
+    Bench b;
+    b.server.online = false;
+    b.sensorSends();
+    b.run(3000);
+    TEST_ASSERT_EQUAL(1, b.uplink->size());
+    b.t.ms += 100000;
+    b.gw->setUnixTime(1797714000UL);  // 2026-12-19T21:00:00Z, пакет - около 103 с назад
+    b.server.online = true;
+    b.run(100);
+    TEST_ASSERT_EQUAL(1, b.server.posts);
+    TEST_ASSERT_TRUE(strstr(b.server.lastPost, "\"received_at\":\"2026-12-19T20:58:1") != nullptr);
 }
 
 // Проверка кода (21.12): часы шлюза не уходят назад, когда millis
@@ -408,6 +478,9 @@ int main() {
     RUN_TEST(test_only_server_types);
     RUN_TEST(test_http_date);
     RUN_TEST(test_restart_notice);
+    RUN_TEST(test_no_server_no_path);
+    RUN_TEST(test_poll_backoff);
+    RUN_TEST(test_early_packet_gets_time);
     RUN_TEST(test_unix_time_after_millis_wrap);
     return UNITY_END();
 }

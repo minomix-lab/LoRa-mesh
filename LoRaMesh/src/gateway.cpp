@@ -43,7 +43,8 @@ bool goesToServer(PacketType type) {
 
 Gateway::Gateway(const Config& cfg, IClock& clock, Node& node, IServerLink& link,
                  Uplink& uplink, DownlinkParser& parser)
-    : cfg_(cfg), clock_(clock), node_(node), link_(link), uplink_(uplink), parser_(parser) {
+    : cfg_(cfg), clock_(clock), node_(node), link_(link), uplink_(uplink), parser_(parser),
+      pollRetry_(cfg.retryMinMs, cfg.retryMaxMs) {
     json_[0] = 0;
     query_[0] = 0;
     reply_[0] = 0;
@@ -64,6 +65,10 @@ void Gateway::begin() {
     }, this);
     polledOnce_ = false;
     restartNotice_ = true;
+    pollRetry_.success();
+    silent_ = false;
+    serverLost_ = false;
+    node_.setServerReachable(true);
 }
 
 void Gateway::setUnixTime(uint32_t unixSec) {
@@ -72,6 +77,7 @@ void Gateway::setUnixTime(uint32_t unixSec) {
     unixBase_ = unixSec;
     baseMs_ = clock_.nowMs();
     timeSet_ = true;
+    uplink_.fillTimes(unixSec, baseMs_);  // Т-10
     node_.setUnixTime(unixSec);  // узел кладёт это время в подтверждения листам
     if (first) {
         beaconDue_ = true;  // Т-01: маяк сразу, как только узнали время
@@ -132,10 +138,36 @@ void Gateway::sendBeacon() {
     notify(GatewayEvent::BeaconSent, static_cast<int32_t>(b.unixTime));
 }
 
-void Gateway::sendUplink(uint32_t now) {
+void Gateway::serverAnswer(int code) {
+    // Ответил хоть что-то, кроме «сервер сломан» (5xx), - связь есть.
+    if (code <= 0 || code >= 500) {
+        serverSilent();
+        return;
+    }
+    silent_ = false;
+    if (!serverLost_) return;
+    serverLost_ = false;
+    node_.setServerReachable(true);
+    notify(GatewayEvent::ServerBack, code);
+}
+
+void Gateway::serverSilent() {
+    const uint32_t now = clock_.nowMs();
+    if (!silent_) {
+        silent_ = true;
+        silentSinceMs_ = now;
+    }
+    if (serverLost_ || now - silentSinceMs_ < cfg_.roleSwitchDelayMs) return;
+    serverLost_ = true;  // Р-08
+    node_.setServerReachable(false);
+    notify(GatewayEvent::ServerLost, static_cast<int32_t>((now - silentSinceMs_) / 1000));
+}
+
+bool Gateway::sendUplink(uint32_t now) {
     const size_t len = uplink_.buildJson(cfg_.deviceId, now, json_, sizeof(json_));
-    if (len == 0) return;
+    if (len == 0) return true;
     const int code = link_.postUplink(json_, len);
+    serverAnswer(code);
     takeServerTime();
     switch (uplink_.onResponse(code, clock_.nowMs())) {
         case UplinkOutcome::Accepted:
@@ -149,8 +181,9 @@ void Gateway::sendUplink(uint32_t now) {
         case UplinkOutcome::Retry:
             ++stats_.uplinkFail;
             notify(GatewayEvent::UplinkFailed, code);
-            break;
+            return false;
     }
+    return true;
 }
 
 void Gateway::poll(uint32_t now) {
@@ -161,6 +194,9 @@ void Gateway::poll(uint32_t now) {
     reply_[0] = 0;
     const int code = link_.getDownlink(query_, reply_, sizeof(reply_), outLen);
     uplink_.onDownlinkResponse(code);
+    serverAnswer(code);
+    if (code >= 200 && code < 300) pollRetry_.success();
+    else pollRetry_.fail(clock_.nowMs());
     // Отметка «перезапустился» - пока сервер её не принял (первый опрос мог не дойти).
     if (code >= 200 && code < 300) restartNotice_ = false;
     takeServerTime();
@@ -194,9 +230,13 @@ void Gateway::loop() {
     const uint32_t now = clock_.nowMs();
     uplink_.expire(now);
 
-    if (timeSet_ && (beaconDue_ || now - lastBeaconMs_ >= cfg_.beaconPeriodMs)) sendBeacon();
+    if (silent_) serverSilent();  // не прошло ли t_зад
+    if (timeSet_ && !serverLost_ && (beaconDue_ || now - lastBeaconMs_ >= cfg_.beaconPeriodMs)) sendBeacon();
 
-    if (!link_.connected()) return;
+    if (!link_.connected()) {
+        serverSilent();
+        return;
+    }
     // Разговор с сервером ждёт ответа до нескольких секунд, а радио в это
     // время не передаёт. Если в очереди ждёт подтверждение листу, сначала
     // передать его: лист слушает ответ всего t_отв (проверка 5а, 20.12:
@@ -212,8 +252,13 @@ void Gateway::loop() {
     } else {
         deferring_ = false;
     }
-    if (uplink_.readyToSend(now)) sendUplink(now);
-    if (!polledOnce_ || now - lastPollMs_ >= cfg_.pollPeriodMs) poll(clock_.nowMs());
+    // Сервер не ответил - опрос не сразу, а в следующем круге: между двумя
+    // ожиданиями радио успевает принять и передать.
+    if (uplink_.readyToSend(now) && !sendUplink(now)) return;
+    // Неудачный опрос повторяется через 1, 2, 4... с (В-23), удачный - через T_опр.
+    const bool due = pollRetry_.failures() > 0 ? pollRetry_.ready(clock_.nowMs())
+                                               : !polledOnce_ || now - lastPollMs_ >= cfg_.pollPeriodMs;
+    if (due) poll(clock_.nowMs());
 }
 
 }  // namespace loramesh
