@@ -5,8 +5,8 @@
 // узел от сети - тоже устройство с датчиками, а не только ретранслятор.
 //
 // Подключение (любой датчик можно не подключать):
-//  - BME280 (или BMP280 - без влажности): VCC - 3V3, GND - GND, SDA - 18,
-//    SCL - 17 (те же провода, что у экрана); не нужен - AIR_SENSOR = false;
+//  - BME280 (или BMP280 - без влажности): VCC - 3V3, GND - GND, SDA - 42,
+//    SCL - 41; не нужен - AIR_SENSOR = false;
 //  - фоторезистор: 3V3 - фоторезистор - вывод LIGHT_PIN - резистор 10 кОм - GND
 //    (модуль с выводом AO: VCC - 3V3, GND - GND, AO - LIGHT_PIN; у многих
 //    модулей больше света - меньше напряжение, тогда LIGHT_INVERT = true);
@@ -35,7 +35,9 @@ const uint16_t DEVICE_ID = 1;     // у каждой платы свой: 1, 2, 
 // Дальность (SF и мощность) - одна настройка на всю сеть: kLongRange в
 // LoRaMesh/src/config.h. Поменяли - прошейте заново все платы.
 // Датчики и кнопки стенда (-1 - не подключено).
-const bool AIR_SENSOR = true;     // BME280 или BMP280 на проводах экрана
+const bool AIR_SENSOR = true;       // BME280 или BMP280
+const int8_t AIR_SDA = 42;
+const int8_t AIR_SCL = 41;
 const int8_t LIGHT_PIN = 15;
 const bool LIGHT_INVERT = false;
 const int8_t SOIL_PIN = -1;
@@ -318,7 +320,7 @@ void setup() {
         Serial.printf("Экрана нет (%s) - работаю без него.\n", screen.problem());
     }
     if (AIR_SENSOR) {
-        if (env.begin()) Serial.printf("датчик воздуха: %s, адрес 0x%02X\n", env.name(), env.address());
+        if (env.begin(AIR_SDA, AIR_SCL)) Serial.printf("датчик воздуха: %s, адрес 0x%02X\n", env.name(), env.address());
         else Serial.println("датчик воздуха BME280/BMP280 не найден - проверьте провода");
     }
     if (!mesh.begin()) {
