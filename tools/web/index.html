@@ -3,16 +3,81 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LoRaMesh - заглушка сервера</title>
+<title>LoRaMesh · Матрица Daria</title>
+<link rel="icon" href="data:,">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header>
-  <h1>LoRaMesh - заглушка сервера</h1>
+  <h1><i aria-hidden="true"></i>LoRaMesh <span>Панель сети</span></h1>
   <div id="gateway" class="badge off">нет связи с панелью</div>
 </header>
 
 <main>
+  <!-- Дарья, управление матрицей из project_LoRa (2026). -->
+  <section id="matrix">
+    <div class="matrix-heading">
+      <div><div class="eyebrow">LilyGO Daria · WS2812B · 32 × 8</div><h2>Бегущая строка</h2></div>
+      <label>Номер узла<input id="node-id" type="number" min="1" max="65534" value="5" required></label>
+    </div>
+    <div class="matrix-grid">
+      <div>
+        <div class="preview"><canvas id="pixels" width="512" height="128" role="img" aria-label="Предпросмотр текста на матрице"></canvas></div>
+        <div class="preview-info">
+          <label><input type="checkbox" id="board-font">Шрифт платы</label>
+          <button id="preview-toggle" type="button" aria-controls="pixels" hidden>Пауза</button>
+        </div>
+        <form id="message-form">
+          <div class="line"><label for="message">Текст или команда</label><output id="count" for="message"></output></div>
+          <textarea id="message" rows="2" placeholder="Привет, mesh!" required aria-describedby="count warning"></textarea>
+          <div id="warning" role="status"></div>
+          <div id="unsupported" role="status" hidden>Символы, которых нет в шрифте матрицы, пропущены в предпросмотре.</div>
+          <button id="send">Отправить через шлюз <span aria-hidden="true">→</span></button>
+        </form>
+        <p class="hint">Шлюз забирает команды сам: раз в 5 с (пример Gateway), по умолчанию раз в 30 с.</p>
+      </div>
+      <div id="controls">
+        <h3>Цвет текста</h3>
+        <div class="group">
+          <button data-cmd="/yellow"><i style="--c:#ff9822"></i>Янтарный</button>
+          <button data-cmd="/red"><i style="--c:#f04058"></i>Красный</button>
+          <button data-cmd="/green"><i style="--c:#10ae79"></i>Зелёный</button>
+          <button data-cmd="/blue"><i style="--c:#387bfa"></i>Синий</button>
+          <button data-cmd="/white"><i style="--c:white"></i>Белый</button>
+          <label class="picker">Свой цвет<input type="color" id="custom-color" value="#ff5000"></label>
+          <button id="apply-color">Задать цвет</button>
+        </div>
+        <h3>Режим матрицы</h3>
+        <div class="group">
+          <button data-cmd="/scroll">Строка</button>
+          <button data-cmd="/rainbow"><i class="rainbow"></i>Радуга</button>
+          <button data-cmd="/rgb">Проверка RGB</button>
+          <button data-cmd="/off">Погасить</button>
+        </div>
+        <div class="tuning">
+          <label for="brightness">Яркость <output id="level">5 / 255</output></label>
+          <input id="brightness" type="range" min="1" max="40" value="5">
+          <button id="apply-brightness">Задать яркость</button>
+          <label for="speed">Шаг строки, мс</label>
+          <input id="speed" type="number" min="20" max="1000" value="60" required>
+          <button id="apply-speed">Задать шаг</button>
+        </div>
+        <details>
+          <summary>Заливка и разводка</summary>
+          <p class="hint">После заливки или выключения нажмите «Строка». Смена разводки сохраняется в памяти платы.</p>
+          <div class="group">
+            <button data-cmd="/test_blue">Синяя заливка</button>
+            <button data-cmd="/test_temperature">Белая заливка</button>
+            <button data-cmd="/next">Сменить разводку</button>
+          </div>
+        </details>
+      </div>
+    </div>
+    <div class="result">
+      <div role="status"><strong id="matrix-status">Ответ матрицы</strong><div id="matrix-reply"></div></div>
+      <button data-cmd="/status">Статус платы</button>
+    </div>
+  </section>
   <section>
     <h2>Команда устройству</h2>
     <form id="command">
@@ -74,6 +139,7 @@
     <ul id="log"></ul>
   </section>
 </main>
+<footer>LoRaMesh · заглушка сервера</footer>
 <script src="app.js"></script>
 </body>
 </html>
