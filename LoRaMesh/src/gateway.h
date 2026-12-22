@@ -6,7 +6,9 @@
 //    узлу шлюза - для выполнения или в почтовый ящик соседа-листа (D2);
 //    в первом опросе после включения - отметка «перезапустился»: ящик
 //    пуст, сервер выдаёт команды без результата снова (D4);
-// 4) как только узнал точное время, и дальше раз в T_мая - маяк (Т-01).
+// 4) как только узнал точное время, и дальше раз в T_мая - маяк (Т-01);
+// 5) если связи с сервером нет дольше t_зад - маяк не шлёт, а листам
+//    отвечает «пути нет» (Р-08), пока сервер не ответит снова.
 //
 // Как именно идёт связь с сервером (Wi-Fi или USB-кабель), шлюзу не важно:
 // он говорит через интерфейс IServerLink. Так ядро шлюза проверяется на
@@ -57,6 +59,8 @@ enum class GatewayEvent : uint8_t {
     DownlinkBad,     // пакет с сервера испорчен - в эфир не отдан (Н-17)
     BeaconSent,      // разослан маяк времени
     TimeSet,         // узнали точное время
+    ServerLost,      // сервера нет дольше t_зад: листам - «пути нет», маяка нет (Р-08)
+    ServerBack,      // сервер снова отвечает
 };
 
 class Gateway {
@@ -104,6 +108,8 @@ public:
     // Сейчас по точным часам; 0 - время неизвестно.
     uint32_t unixTime();
     bool hasTime() const { return timeSet_; }
+    // Сервер на связи (или пропал меньше t_зад назад).
+    bool serverAvailable() const { return !serverLost_; }
 
     void setListener(Listener fn, void* ctx = nullptr) { listener_ = fn; listenerCtx_ = ctx; }
     const Stats& stats() const { return stats_; }
@@ -115,7 +121,9 @@ private:
         if (listener_ != nullptr) listener_(ev, detail, listenerCtx_);
     }
     void sendBeacon();
-    void sendUplink(uint32_t now);
+    bool sendUplink(uint32_t now);  // false - сервер не ответил или у него ошибка
+    void serverAnswer(int code);    // код ответа на любой запрос
+    void serverSilent();            // ответа нет или нет дороги до сервера
     void poll(uint32_t now);
     void takeServerTime();
 
@@ -135,6 +143,10 @@ private:
     bool polledOnce_ = false;
     bool restartNotice_ = false;  // сказать серверу «я перезапустился» (D4)
     uint32_t lastPollMs_ = 0;
+    RetryBackoff pollRetry_;   // паузы между неудачными опросами (В-23)
+    bool silent_ = false;      // сервер молчит с silentSinceMs_
+    uint32_t silentSinceMs_ = 0;
+    bool serverLost_ = false;  // молчит дольше t_зад
     bool deferring_ = false;   // откладываем разговор с сервером
     uint32_t deferSinceMs_ = 0;
 

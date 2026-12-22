@@ -96,7 +96,7 @@ void Node::sendTimeRequest() {
 }
 
 bool Node::hasGatewayPath() {
-    if (role_ == Role::Gateway) return true;
+    if (role_ == Role::Gateway) return serverReachable_;
     return heardBeacon_ && clock_.nowMs() - lastBeaconMs_ < cfg_.beaconPeriodMs;
 }
 

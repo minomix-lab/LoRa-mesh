@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <set>
+
 #include "check.h"
 #include "fakes.h"
 
@@ -210,16 +212,28 @@ constexpr uint32_t kServerTime = 1798000000UL;  // время заглушки �
 constexpr uint16_t kCodes[] = {1, 2};
 constexpr uint8_t kWidths[] = {2, 2};
 
-// Заглушка сервера: всегда на связи, всё принимает, считает пакеты.
+// Заглушка сервера: всё принимает, считает пакеты и значения первого датчика.
 class FakeServer : public IServerLink {
 public:
     int posts = 0;
     int packets = 0;  // сколько пакетов пришло во всех POST /uplink
-    bool connected() override { return true; }
+    bool online = true;
+    std::set<uint32_t> values;
+    bool connected() override { return online; }
     int postUplink(const char* json, size_t) override {
         ++posts;
-        for (const char* p = strstr(json, "\"data\""); p != nullptr; p = strstr(p + 1, "\"data\""))
+        for (const char* p = strstr(json, "\"data\""); p != nullptr; p = strstr(p + 1, "\"data\"")) {
             ++packets;
+            const char* s = p + 8;  // после "data":"
+            uint8_t buf[kMaxPacket];
+            const int n = base64::decode(s, static_cast<size_t>(strchr(s, '"') - s), buf, sizeof(buf));
+            DataSummary d;
+            if (n > 0)
+                decodeData(buf, static_cast<size_t>(n), [](uint16_t) -> uint8_t { return 2; }, d,
+                           [](uint16_t code, uint8_t, uint32_t raw, void* c) {
+                               if (code == 1) static_cast<std::set<uint32_t>*>(c)->insert(raw);
+                           }, &values);
+        }
         return 200;
     }
     int getDownlink(const char*, char* out, size_t cap, size_t& outLen) override {
@@ -416,6 +430,40 @@ void test_leaf_no_gateway_keeps() {
     TEST_ASSERT_FALSE(net.node[1]->hasGatewayPath());
 }
 
+// Р4: сервер пропал на 2 часа. Через t_зад шлюз отвечает «пути нет», лист
+// (копит без шлюза) держит замеры у себя, а не в очереди шлюза, где они
+// стёрлись бы через t_оч = 20 мин; сервер вернулся - дошли все до одного.
+// (Пакет, принятый в первую минуту обрыва, шлюз ещё берёт себе.)
+void test_two_hour_outage_loses_nothing() {
+    LeafNet net(1, true, keepConfig());
+    net.medium.link(0, 1, -70);  // лист - шлюз
+    net.run(3000);
+    net.leaf->begin(100, false, ResetReason::DeepSleep);
+    net.leaf->setSensors(kCodes, kWidths, 2);
+    int32_t made = 0;
+    const auto cycle = [&]() {  // замер и сеанс раз в 5 минут
+        for (int k = 0; k < 300; ++k) {
+            net.t.ms += 999;
+            net.step();
+        }
+        const int32_t v[2] = {1000 + made++, 1};
+        net.leaf->addMeasurement(v);
+        const SessionResult r = net.session();
+        net.run(3000);
+        return r;
+    };
+    for (int i = 0; i < 3; ++i) TEST_ASSERT_TRUE(cycle() == SessionResult::Delivered);
+    net.server.online = false;
+    for (int i = 0; i < 24; ++i) TEST_ASSERT_TRUE(cycle() == SessionResult::KeptNoGateway);
+    TEST_ASSERT_EQUAL(24, net.leaf->state().count());
+    net.server.online = true;
+    // Накопленное уходит порциями по 2 пакета за сеанс (В-21).
+    for (int i = 0; i < 12; ++i) TEST_ASSERT_TRUE(cycle() == SessionResult::Delivered);
+    TEST_ASSERT_EQUAL(0, net.leaf->state().count());
+    TEST_ASSERT_EQUAL(0, net.leaf->state().lostCount());
+    TEST_ASSERT_EQUAL(made, net.server.values.size());
+}
+
 // Заряд ниже U_крит: радио листа не включалось, в эфире тихо (П-03).
 void test_leaf_low_battery_silent() {
     Config c;
@@ -472,6 +520,7 @@ int main() {
     RUN_TEST(test_leaf_lost_ack);
     RUN_TEST(test_leaf_two_neighbours_one_answers);
     RUN_TEST(test_leaf_no_gateway_keeps);
+    RUN_TEST(test_two_hour_outage_loses_nothing);
     RUN_TEST(test_leaf_low_battery_silent);
     RUN_TEST(test_gateway_path_after_millis_wrap);
     return UNITY_END();

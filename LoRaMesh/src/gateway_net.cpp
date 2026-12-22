@@ -78,7 +78,7 @@ int HttpLink::postUplink(const char* json, size_t len) {
     HTTPClient http;
     http.setTimeout(kTimeoutMs);
 #if !defined(ESP8266)
-    http.setConnectTimeout(kTimeoutMs);
+    http.setConnectTimeout(kConnectMs);
 #endif
     String url = String(url_) + "/uplink";
     if (!http.begin(client, url)) return -1;
@@ -99,7 +99,7 @@ int HttpLink::getDownlink(const char* path, char* out, size_t cap, size_t& outLe
     HTTPClient http;
     http.setTimeout(kTimeoutMs);
 #if !defined(ESP8266)
-    http.setConnectTimeout(kTimeoutMs);
+    http.setConnectTimeout(kConnectMs);
 #endif
     String url = String(url_) + path;
     if (!http.begin(client, url)) return -1;

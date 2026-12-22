@@ -16,7 +16,8 @@
 // Запуск: tests/run_tests.bat - короткий вариант (20 устройств, 6 часов,
 // 3 зерна). Полный (20-50 устройств, сутки, 10 зёрен):
 //   test_simulation.exe full        (собрать с -O2, идёт около получаса)
-//   test_simulation.exe one <зерно> <устройств> <часов>
+//   test_simulation.exe one <зерно> <устройств> <часов> [keep]
+//   (keep - листы копят замеры без шлюза, keepWithoutGateway)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -152,6 +153,7 @@ struct Params {
     int devices = 20;
     uint32_t hours = 6;
     bool harsh = true;  // перезагрузки шлюза и обрыв на час
+    bool keep = false;  // keepWithoutGateway у листов
 };
 
 struct Sim {
@@ -226,6 +228,7 @@ struct Sim {
                 d.index = i;
                 d.id = static_cast<uint16_t>(100 + i);
                 d.cfg.deviceId = d.id;
+                d.cfg.keepWithoutGateway = prm.keep;
                 dev.push_back(d);
             }
             for (int a = 0; a < n; ++a)
@@ -677,6 +680,7 @@ int main(int argc, char** argv) {
         p.devices = atoi(argv[3]);
         p.hours = static_cast<uint32_t>(atoi(argv[4]));
         p.harsh = argc <= 5 || strcmp(argv[5], "mild") != 0;
+        p.keep = argc > 5 && strcmp(argv[5], "keep") == 0;
         check::total()++;
         simulate(p, true);
     } else {

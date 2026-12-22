@@ -99,6 +99,10 @@ public:
     bool push(const uint8_t* data, size_t len, int16_t rssi, float snr,
               uint32_t unixSec, uint32_t nowMs);
 
+    // Стало известно точное время (Т-10): дописать время приёма пакетам,
+    // которые пришли раньше. unixSec - сейчас по точным часам.
+    void fillTimes(uint32_t unixSec, uint32_t nowMs);
+
     // Стереть пакеты, которые ждут дольше t_оч.
     void expire(uint32_t nowMs);
 

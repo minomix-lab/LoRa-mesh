@@ -186,6 +186,14 @@ bool Uplink::push(const uint8_t* data, size_t len, int16_t rssi, float snr,
     return true;
 }
 
+void Uplink::fillTimes(uint32_t unixSec, uint32_t nowMs) {
+    for (size_t i = 0; i < count_; ++i) {
+        Item& it = at(i);
+        const uint32_t ago = static_cast<uint32_t>(nowMs - it.rxMs) / 1000;
+        if (it.unixSec == 0 && ago < unixSec) it.unixSec = unixSec - ago;
+    }
+}
+
 void Uplink::expire(uint32_t nowMs) {
     // Пакеты лежат по порядку приёма: старые - в начале.
     while (count_ > 0 && static_cast<uint32_t>(nowMs - at(0).rxMs) >= keepMs_) {
