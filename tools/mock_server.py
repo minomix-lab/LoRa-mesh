@@ -30,6 +30,7 @@ import bisect
 import json
 import math
 import random
+import re
 import socket
 import sys
 import threading
@@ -1359,10 +1360,42 @@ def console_command(core, line, now):
     return "не понял команду, наберите help"
 
 
+class LogCopy:
+    """Вывод в консоль и та же строка в файл. У строк без времени в файле
+    время добавляется: по нему logs_to_check.py вырезает кусок проверки."""
+
+    def __init__(self, console, file, now=time.time):
+        self.console, self.file, self.now = console, file, now
+        self.lock = threading.Lock()
+        self.fresh = True
+
+    def write(self, text):
+        self.console.write(text)
+        with self.lock:
+            for part in text.splitlines(keepends=True):
+                if self.fresh and part.strip() and not re.match(r"\d\d:\d\d:\d\d  ", part):
+                    self.file.write(clock(self.now()) + "  ")
+                self.file.write(part)
+                self.fresh = part.endswith("\n")
+            self.file.flush()
+        return len(text)
+
+    def typed(self, line):
+        """Набранная команда: на экране она уже есть, нужна только в файле."""
+        with self.lock:
+            self.file.write(f"{clock(self.now())}  > {line.strip()}\n")
+            self.file.flush()
+
+    def flush(self):
+        self.console.flush()
+
+
 def console_loop(core, server):
     # Конец ввода (запуск без окна консоли) сервер не останавливает - только quit.
     try:
         for line in sys.stdin:
+            if isinstance(sys.stdout, LogCopy) and line.strip():
+                sys.stdout.typed(line)
             answer = console_command(core, line, time.time())
             if answer is None:
                 server.shutdown()
@@ -1425,7 +1458,12 @@ def main():
     except OSError as e:
         print(f"Не удалось занять порт {args.port}: {e}. Может, заглушка уже запущена?")
         sys.exit(1)
+    logs = Path(__file__).resolve().parent.parent / "logs"
+    logs.mkdir(exist_ok=True)
+    log_path = logs / f"сервер {time.strftime('%Y-%m-%d %H-%M-%S')}.log"
+    sys.stdout = LogCopy(sys.stdout, open(log_path, "w", encoding="utf-8"))
     print(f"Заглушка сервера LoRaMesh, порт {args.port}")
+    print(f"Запись: logs\\{log_path.name}")
     print(f"Панель в браузере на этом компьютере: http://localhost:{args.port}/")
     addrs = lan_addresses()
     if addrs:
