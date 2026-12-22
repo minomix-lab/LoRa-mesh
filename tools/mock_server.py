@@ -219,6 +219,76 @@ def encode_command(net, role, device, seq, hops, target, cmd_id, ttl_min, code, 
     return pkt
 
 
+# Матрица Дарьи, LoRaMesh/examples/MatrixNode/MatrixProtocol.h.
+DEV_COMMANDS = {
+    80: "текст", 81: "цвет текста", 82: "эффект", 83: "заливка",
+    84: "яркость", 85: "шаг строки, мс", 86: "диагностика", 87: "смена разводки",
+}
+MODES = ("бегущая строка", "радуга", "проверка RGB", "заливка")
+
+
+def custom_value(device, code, text, hex_value, *, raw=False):
+    if type(device) is not int or not 1 <= device < BROADCAST:
+        raise ValueError("укажите одно устройство от 1 до 65534")
+    if type(code) is not int or not 64 <= code <= 32767:
+        raise ValueError("код разработчика от 64 до 32767")
+    if text is not None and hex_value is not None:
+        raise ValueError("передайте либо text, либо hex")
+    if text is not None:
+        if not isinstance(text, str):
+            raise ValueError("text должен быть строкой")
+        payload = text.encode("utf-8")
+    else:
+        if hex_value is not None and not isinstance(hex_value, str):
+            raise ValueError("hex должен быть строкой")
+        try:
+            payload = bytes.fromhex(hex_value or "")
+        except ValueError:
+            raise ValueError("в hex нужны пары шестнадцатеричных цифр") from None
+    if len(payload) > 240:
+        raise ValueError("значение длиннее 240 байт")
+    if code not in DEV_COMMANDS or raw:
+        return payload, f"код {code} ({len(payload)} байт)"
+
+    name = "матрица: " + DEV_COMMANDS[code]
+    if code == 80:
+        if not payload or any(b < 32 or b == 127 for b in payload):
+            raise ValueError("нужна одна строка от 1 до 240 байт")
+        return payload, f"{name} «{payload.decode('utf-8')}»"
+    if len(payload) != {81: 3, 82: 1, 83: 3, 84: 1, 85: 2, 86: 0, 87: 0}[code]:
+        raise ValueError(f"{name} - неверная длина значения")
+    if code in (81, 83):
+        name += " #" + payload.hex().upper()
+    elif code in (82, 84, 85):
+        number = int.from_bytes(payload, "little")
+        lo, hi = {82: (0, 2), 84: (1, 40), 85: (20, 1000)}[code]
+        if not lo <= number <= hi:
+            raise ValueError(f"{name} - значение от {lo} до {hi}")
+        name += " " + (MODES[number] if code == 82 else str(number))
+    return payload, name
+
+
+def matrix_reply(code, b):
+    if code == 86:
+        if len(b) == 7 and b[0] == ord("S") and b[4] <= 1:
+            return (f"GPIO{b[1]}, светодиодов {get16(b, 2)}, RMT "
+                    f"{'включён' if b[4] else 'выключен'}, максимум пикселей {get16(b, 5)}")
+    elif (11 <= len(b) <= 32 and b[0] == ord("M") and b[1] < len(MODES)
+          and len(b) - 11 <= b[10] <= 240 and b[9] < 16 and 1 <= b[8] <= 40):
+        try:
+            preview = b[11:].decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        if len(b) - 11 < b[10]:
+            preview += "..."
+        mode = MODES[b[1]]
+        if b[1] == 3:
+            mode = "заливка #" + b[5:8].hex().upper() if any(b[5:8]) else "погашена"
+        return (f"{mode}, цвет #{b[2:5].hex().upper()}, яркость {b[8]}/255, "
+                f"разводка {b[9]}, текст «{preview}» ({b[10]} байт)")
+    return None
+
+
 def is_no_value(raw, width):
     """Отметка «нет значения» (датчик не ответил, В-19): все байты значения
     равны 0xFF (packet.h, noValueRaw)."""
@@ -436,6 +506,8 @@ class MockServer:
         exact = bool(h["flags"] & FLAG_TIME_EXACT)
         # Нет точного времени - в пакете «сколько секунд назад» (протокол, п. 4).
         first = d["first_time"] if exact else received - d["first_time"]
+        if first < 0:
+            raise PacketError("время замера раньше начала отсчёта UNIX")
         parts = []
         repeats = 0
         for i in range(d["samples"]):
@@ -497,8 +569,14 @@ class MockServer:
         h = r["header"]
         cmd = self.commands.get(r["id"])
         text = f"устройство {h['device']}: команда {r['id']} {STATUS_TEXT[r['status']]}"
-        report = decode_state_report(r["data"]) if r["data"] else None
-        reply = state_report_text(report) if report else (r["data"].hex(" ") if r["data"] else "")
+        if cmd and (cmd["device"] not in (h["device"], BROADCAST) or h["net"] != self.net):
+            self.say(f"ответ на команду {r['id']} из другой сети или от другого устройства, пропущен", now)
+            return
+        code = cmd["code"] if cmd else None
+        report = decode_state_report(r["data"]) if code == CMD_STATE else None
+        reply = state_report_text(report) if report else r["data"].hex(" ")
+        if code in DEV_COMMANDS and r["data"] and r["status"] == STATUS_DONE:
+            reply = matrix_reply(code, r["data"]) or ("неизвестный формат: " + reply)
         if reply:
             text += f", {'состояние' if report else 'данные'}: {reply}"
         if cmd is None:
@@ -516,9 +594,10 @@ class MockServer:
 
     # ---------- очередь команд
 
-    def queue_command(self, device, kind, now, value=None, code=None, on=None):
+    def queue_command(self, device, kind, now, value=None, code=None, on=None,
+                      *, text=None, hex_value=None, raw=False):
         """Поставить команду в очередь. Возвращает номер команды.
-        kind: period, measure, sensor, poll, status, reboot."""
+        kind: period, measure, sensor, poll, status, reboot, custom."""
         if not isinstance(device, int) or not 0 <= device <= 0xFFFF:
             raise ValueError("номер устройства от 0 до 65535 (65535 - всем)")
         if kind in ("period", "measure"):
@@ -537,6 +616,9 @@ class MockServer:
             payload = write_code(code) + bytes((1 if on else 0,))
             name = f" ({SENSORS[code][0]})" if code in SENSORS else ""
             desc = f"{'включить' if on else 'выключить'} датчик {code}{name}"
+        elif kind == "custom":
+            ccode = code
+            payload, desc = custom_value(device, code, text, hex_value, raw=raw)
         elif kind == "poll":
             ccode, payload, desc = CMD_SAMPLE_NOW, b"", CMD_NAMES[CMD_SAMPLE_NOW]
         elif kind == "status":
@@ -656,7 +738,7 @@ class MockServer:
                 if cmd["state"] == WAITING and cmd["handed"] is not None:
                     state_text += " (выдана шлюзу)"
                 commands.append({
-                    "id": cmd["id"], "device": cmd["device"], "text": cmd["text"],
+                    "id": cmd["id"], "device": cmd["device"], "text": cmd["text"], "code": cmd["code"],
                     "state": cmd["state"], "state_text": state_text, "tries": cmd["tries"],
                     "note": cmd["note"], "reply": cmd["reply"], "created": stamp(cmd["created"]),
                 })
@@ -913,7 +995,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply_json(200 if ok else 409, {"ok": ok})
             cmd_id = self.core.queue_command(
                 body.get("device"), body.get("kind"), now,
-                value=body.get("value"), code=body.get("code"), on=body.get("on"))
+                value=body.get("value"), code=body.get("code"), on=body.get("on"),
+                text=body.get("text"), hex_value=body.get("hex"))
             return self.reply_json(200, {"id": cmd_id})
         except ContentTypeError as e:
             return self.reply_json(415, {"error": str(e)})
@@ -1085,6 +1168,8 @@ HELP = """Команды (номер устройства - как DEVICE_ID в 
   cmd <устройство> poll                    опросить датчики сейчас
   cmd <устройство> status                  прислать состояние
   cmd <устройство> reboot                  перезагрузиться
+  cmd 5 text Привет, mesh!                 показать текст на матрице
+  cmd 5 raw 81 FF0000                      тест кода и байтов без проверки значения матрицы
   list                                     очередь команд
   cancel <номер команды>                   отменить команду
   help                                     эта подсказка
@@ -1113,6 +1198,11 @@ def console_command(core, line, now):
                 core.queue_command(device, kind, now, value=int(words[3]))
             elif kind == "sensor" and len(words) == 5 and words[4].lower() in ("on", "off"):
                 core.queue_command(device, kind, now, code=int(words[3]), on=words[4].lower() == "on")
+            elif kind == "text" and len(words) >= 4:
+                core.queue_command(device, "custom", now, code=80, text=line.split(None, 3)[3])
+            elif kind == "raw" and len(words) >= 4:
+                core.queue_command(device, "custom", now, code=int(words[3]),
+                                   hex_value="".join(words[4:]), raw=True)
             elif kind in ("poll", "status", "reboot") and len(words) == 3:
                 core.queue_command(device, kind, now)
             else:
