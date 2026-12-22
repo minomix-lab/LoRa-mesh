@@ -54,6 +54,10 @@ const uint16_t DEVICE_ID = 2;     // номер шлюза (у каждой пл
 // настройки: SF7, -9 дБм для стола.
 const bool LONG_RANGE = true;
 const int8_t TX_POWER_DBM = LONG_RANGE ? 14 : -9;  // 14 дБм = 25 мВт - разрешённый предел
+// Как часто спрашивать сервер о командах. По умолчанию в библиотеке 30 с;
+// для показа 5 с: текст с панели появляется на матрице почти сразу. Эфир
+// это не занимает - опрос идёт по Wi-Fi или кабелю.
+const uint32_t POLL_PERIOD_MS = 5000;
 // Только для стола и стенда: true - «лист далеко» (см. выше). В сети - false.
 const bool LEAF_FAR = false;
 // Тумблер «лист далеко»: вывод - тумблер - GND. Замкнут - лист далеко,
@@ -68,6 +72,7 @@ Config makeConfig() {
     Config c;
     c.deviceId = DEVICE_ID;
     c.txPowerDbm = TX_POWER_DBM;
+    c.pollPeriodMs = POLL_PERIOD_MS;
     if (LONG_RANGE) {
         c.spreadingFactor = 10;  // пакет вшестеро дольше, но слышен на ~7,5 дБ слабее
         c.ackWaitMs = 2000;      // лист ждёт ответ дольше: ответ тоже идёт дольше

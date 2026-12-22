@@ -462,6 +462,51 @@ class Commands(unittest.TestCase):
         self.assertEqual(61, g["last_poll_ago"])
 
 
+class MatrixNode(unittest.TestCase):
+    def test_documented_packets(self):
+        core = ms.MockServer(first_id=0x1234, out=lambda _: None)
+        core.seq = 0x100
+        ms.console_command(core, "cmd 5 text Привет", T0)
+        ms.console_command(core, "cmd 5 raw 81 FF0000", T0)
+        packets = core.downlink([], T0)["packets"]
+        self.assertEqual(bytes.fromhex("01 24 00 00 01 01 04 05 00 34 12 1E 50 0C "
+                                       "D0 9F D1 80 D0 B8 D0 B2 D0 B5 D1 82"),
+                         base64.b64decode(packets[0]["data"]))
+        self.assertEqual(bytes.fromhex("01 24 00 00 02 01 04 05 00 35 12 1E 51 03 FF 00 00"),
+                         base64.b64decode(packets[1]["data"]))
+
+    def test_values(self):
+        core, _ = quiet_server()
+        for code, value in [(80, "00"), (80, "d0"), (81, "ff00"), (82, "03"), (83, ""),
+                            (84, "00"), (84, "29"), (85, "1300"), (85, "e903"), (87, "01")]:
+            with self.assertRaises(ValueError):
+                core.queue_command(5, "custom", T0, code=code, hex_value=value)
+        for code, value in [(82, "02"), (83, "000000"), (84, "28"), (85, "e803"), (86, ""), (87, "")]:
+            core.queue_command(5, "custom", T0, code=code, hex_value=value)
+        self.assertEqual("", ms.console_command(core, "cmd 5 raw 81 FF00", T0))
+        self.assertEqual("", ms.console_command(core, "cmd 5 raw 90", T0))
+        self.assertEqual(8, len(core.commands))
+
+    def test_wrong_sender_and_repeat(self):
+        core, _ = quiet_server(retry=120)
+        core.queue_command(5, "custom", T0, code=86)
+        core.downlink([], T0)
+        core.uplink(uplink_body(result_packet(3, 1, 5)), T0+1)
+        self.assertEqual(ms.WAITING, core.commands[5]["state"])
+        self.assertEqual(5, core.downlink([], T0+120)["packets"][0]["id"])
+        core.uplink(uplink_body(result_packet(5, 1, 5, data=bytes.fromhex("53 26 00 01 01 35 00"))), T0+121)
+        self.assertIn("GPIO38, светодиодов 256, RMT включён, максимум пикселей 53", core.commands[5]["reply"])
+        self.assertFalse(core.downlink([], T0+300)["packets"])
+
+    def test_invalid_time_does_not_block_result(self):
+        core, _ = quiet_server()
+        core.queue_command(5, "custom", T0, code=81, hex_value="FFFFFF")
+        bad = data_packet(1, 1, 0xffffffff, 10, [(1, [1])])
+        _, result = core.uplink(uplink_body(bad, result_packet(5, 2, 5)), T0)
+        self.assertEqual(1, result["bad"])
+        self.assertEqual(ms.DONE, core.commands[5]["state"])
+
+
 class OverHttp(unittest.TestCase):
     """Настоящий сервер на свободном порту: запросы как от шлюза и от панели."""
 
@@ -489,6 +534,27 @@ class OverHttp(unittest.TestCase):
         except urllib.error.HTTPError as e:
             with e:
                 return e.code, e.headers.get_content_type(), e.read()
+
+    def test_matrix(self):
+        data = {"device": 5, "kind": "custom", "code": 80, "text": "я" * 120}
+        for change in ({"device": 0}, {"device": 65535}, {"code": 63}, {"code": 32768},
+                       {"text": "я" * 121}, {"hex": "FF"}, {"text": ""}):
+            self.assertEqual(400, self.request("/api/command", {**data, **change})[0])
+        status, _, body = self.request("/api/command", data)
+        self.assertEqual(200, status)
+        cid = json.loads(body)["id"]
+        packets = json.loads(self.request("/downlink?gateway=2")[2])["packets"]
+        packet = next(p for p in packets if p["id"] == cid)
+        self.assertEqual(254, len(base64.b64decode(packet["data"])))
+        m = bytes.fromhex("4D 00 FF 50 00 00 00 00 05 08 F0") + ("я" * 10).encode()
+        answer = bytearray(result_packet(5, 401, cid, data=m))
+        answer[1] = 0x15
+        self.request("/uplink", uplink_body(answer))
+        state = json.loads(self.request("/api/state")[2])
+        result = next(c for c in state["commands"] if c["id"] == cid)
+        self.assertEqual("done", result["state"])
+        self.assertIn("бегущая строка, цвет #FF5000", result["reply"])
+        self.assertIn("яяя...» (240 байт)", result["reply"])
 
     def test_uplink_example_file(self):
         example = (Path(__file__).resolve().parent / "example_uplink.json").read_bytes()
