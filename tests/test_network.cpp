@@ -365,9 +365,16 @@ void test_leaf_lost_ack() {
 
 // Два соседа листа слышат друг друга: ответил один, второй, услышав
 // чужое подтверждение, свой ответ отменил (Э-03).
+// Лист с включённым «копить без шлюза» (по умолчанию выключено с Р1).
+Config keepConfig() {
+    Config c;
+    c.keepWithoutGateway = true;
+    return c;
+}
+
 void test_leaf_two_neighbours_one_answers() {
     for (int round = 0; round < 5; ++round) {  // разные сигналы и паузы
-        LeafNet net(2, false);
+        LeafNet net(2, false, keepConfig());
         net.medium.link(0, 1, static_cast<int16_t>(-60 - 10 * round));
         net.medium.link(0, 2, -80);
         net.medium.link(1, 2, -70);
@@ -384,7 +391,7 @@ void test_leaf_two_neighbours_one_answers() {
 // Шлюза в сети нет: сосед отвечает «пути к шлюзу нет», замеры остаются
 // у листа (В-12) и уходят позже, когда шлюз появился.
 void test_leaf_no_gateway_keeps() {
-    LeafNet net(1, false);
+    LeafNet net(1, false, keepConfig());
     net.medium.link(0, 1, -70);
     net.wakeAndMeasure(3);
     TEST_ASSERT_TRUE(net.session() == SessionResult::KeptNoGateway);

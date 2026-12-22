@@ -173,11 +173,13 @@ void test_ack_erases_and_sets_time() {
     TEST_ASSERT_TRUE((b.leaf->state().at(0).flags & LeafMeasurement::TimeExact) != 0);
 }
 
-// Подтверждение без пути к шлюзу: замеры остаются (В-12); если
-// keepWithoutGateway выключен - стираются.
+// Подтверждение без пути к шлюзу: с keepWithoutGateway замеры остаются
+// (В-12); по умолчанию (выключен, Р1) - стираются.
 void test_no_gateway_keeps_measurements() {
     {
-        Bench b(Config(), false);
+        Config c;
+        c.keepWithoutGateway = true;
+        Bench b(c, false);
         b.wake();
         b.measure(2);
         TEST_ASSERT_TRUE(b.session() == SessionResult::KeptNoGateway);
@@ -189,9 +191,7 @@ void test_no_gateway_keeps_measurements() {
         TEST_ASSERT_TRUE((b.leaf->state().at(0).flags & LeafMeasurement::TimeExact) != 0);
     }
     {
-        Config c;
-        c.keepWithoutGateway = false;
-        Bench b(c, false);
+        Bench b(Config(), false);
         b.wake();
         b.measure(2);
         TEST_ASSERT_TRUE(b.session() == SessionResult::Delivered);
