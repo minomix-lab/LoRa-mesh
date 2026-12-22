@@ -303,6 +303,8 @@ void test_T05_before_min_year() {
 // прошлой подводки пересчитано по прямой, расписание сдвинуто.
 void test_T06_big_correction_recomputes() {
     LeafBench b;
+    b.cfg.keepWithoutGateway = true;  // замеры должны остаться в буфере
+    b.newLeaf();
     b.wake(kUnix, true);
     b.leaf->state().setLastSyncSec(kUnix);  // подводили только что
     // Часы платы «убежали»: через 1000 с по своим часам они спешат на 100 с.

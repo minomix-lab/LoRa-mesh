@@ -92,9 +92,10 @@ struct Bench {
     Results heard;  // что сосед услышал от листа
     int handlerCalls = 0;
 
-    explicit Bench(bool gatewayPath = true) {
+    explicit Bench(bool gatewayPath = true, bool keepWithoutGateway = false) {
         medium.link(0, 1, -60);
         leafCfg.deviceId = kLeafId;
+        leafCfg.keepWithoutGateway = keepWithoutGateway;
         nodeCfg.deviceId = 2;
         leaf = new Leaf(leafCfg, leafClock, leafRadio, storage);
         node = new Node(nodeCfg, nodeClock, nodeRadio);
@@ -559,7 +560,7 @@ void test_leaf_broadcast() {
 // Пути к шлюзу нет: замеры остались у листа (В-12), но команды из ящика
 // выполнены и результаты отправлены.
 void test_leaf_no_gateway_still_runs_commands() {
-    Bench b(false);
+    Bench b(false, true);  // «копить без шлюза» включён - замер остаётся
     b.command(kLeafId, 32, CommandCode::SetSendPeriod, k120, 2);
     TEST_ASSERT_TRUE(b.session() == SessionResult::KeptNoGateway);
     TEST_ASSERT_EQUAL(1, b.leaf->state().count());

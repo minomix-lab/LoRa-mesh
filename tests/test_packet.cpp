@@ -203,7 +203,7 @@ void test_config_defaults_legal() {
     TEST_ASSERT_EQUAL(64, Config::dedupSize);        // N_пам
     TEST_ASSERT_TRUE(c.leafCad);
     TEST_ASSERT_EQUAL(0, c.suppressCopies);
-    TEST_ASSERT_TRUE(c.keepWithoutGateway);
+    TEST_ASSERT_FALSE(c.keepWithoutGateway);  // Р1: руководитель 21.12
     // Выводы T3S3 SX1262 - как в описании платы.
     TEST_ASSERT_EQUAL(7, kPinsT3S3.cs);
     TEST_ASSERT_EQUAL(33, kPinsT3S3.dio1);

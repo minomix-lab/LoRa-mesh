@@ -105,7 +105,13 @@ int RadioSx1262::send(const uint8_t* data, size_t len) {
 
 int RadioSx1262::channelBusy() {
     if (!started_) return RADIOLIB_ERR_CHIP_NOT_FOUND;
+    // «Занят» - только если проверка канала услышала LoRa два раза подряд.
+    // На проверке 8в (22.12, SF10) SX1262 у шлюза и листа десятки раз подряд
+    // слышала «занято», когда никто не передавал, а SX1276 рядом - ни разу:
+    // одиночные ложные срабатывания. Настоящий пакет при SF10 длится сотни
+    // мс и попадает в обе проверки (каждая - 4 символа, около 33 мс).
     int16_t st = chip_.scanChannel();
+    if (st == RADIOLIB_LORA_DETECTED) st = chip_.scanChannel();
     listen();
     if (st == RADIOLIB_LORA_DETECTED) return radio_status::Busy;
     if (st == RADIOLIB_CHANNEL_FREE) return radio_status::Free;
