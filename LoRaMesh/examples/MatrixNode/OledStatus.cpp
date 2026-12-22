@@ -2,6 +2,7 @@
 #include "OledStatus.h"
 
 #include <Adafruit_SSD1306.h>
+#include <LoRaMesh.h>
 #include <Wire.h>
 #include <U8g2_for_Adafruit_GFX.h>
 
@@ -48,7 +49,7 @@ void OledStatus::update(const Panel& p) {
   screen.clearDisplay();
   row(9, "Daria #");
   font.print(DEVICE_ID);
-  font.print(LONG_RANGE ? "  SF10" : "  SF7");
+  font.print(loramesh::kLongRange ? "  SF10" : "  SF7");
   if (p.error) {
     row(21, "Ошибка радио ");
     font.print(p.error);

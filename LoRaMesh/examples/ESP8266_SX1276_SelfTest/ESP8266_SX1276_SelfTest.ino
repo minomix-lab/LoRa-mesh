@@ -15,7 +15,7 @@
 //      должен быть 0x12), где сброс RST и прерывание DIO0;
 //   5. радио через RadioLib на 869,0 МГц, проверка канала;
 //   6. приём 30 секунд: 15 с при SF7 (пример RadioPing на LilyGo) и 15 с при
-//      SF10 (примеры Leaf, Gateway, Node с LONG_RANGE) - печатает RSSI;
+//      SF10 (примеры Leaf, Gateway, Node при kLongRange = true) - печатает RSSI;
 //   7. передача одного тестового пакета - только если нажать FLASH (с
 //      антенной!); без нажатия в эфир ничего не уходит.
 // В конце - итог и строка «выводы для скетчей».
@@ -355,7 +355,7 @@ void testReceive() {
     }
     Serial.println("     15 секунд при SF7 (RadioPing):");
     int n = listenFor(15000);
-    Serial.println("     15 секунд при SF10 (Leaf, Gateway, Node с LONG_RANGE):");
+    Serial.println("     15 секунд при SF10 (Leaf, Gateway, Node при kLongRange = true):");
     if (startRadio(10) == RADIOLIB_ERR_NONE) n += listenFor(15000);
     if (n > 0) {
         Serial.printf("     принято пакетов: %d\n", n);

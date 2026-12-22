@@ -10,8 +10,7 @@ using namespace loramesh;
 Config makeConfig() {
     Config c;
     c.deviceId = 5;          // номер матрицы (предложение), у каждой платы свой
-    c.txPowerDbm = -9;       // на столе -9 дБм; в сети и на показе - 14
-    // c.spreadingFactor = 10; c.ackWaitMs = 2000;  // только если так же настроен шлюз (LONG_RANGE)
+    applyRange(c);  // SF, мощность и ожидание ответа - одни на всю сеть (kLongRange в config.h)
     return c;
 }
 LoRaMesh mesh(makeConfig());
@@ -41,7 +40,7 @@ void loop() {
 | `netId` | 1 | номер сети | не менять |
 | `deviceId` | 0 | номер устройства | **5** (предложение); не 0 (сервер) и не 65535 (всем) |
 | `frequencyMHz` | 869.0 | частота | не менять |
-| `spreadingFactor` | 7 | SF, «медленно, но далеко» | **как у шлюза**: пример `Gateway` сейчас стоит с `LONG_RANGE = true` (SF10); разные SF друг друга не слышат |
+| `spreadingFactor` | 7 | SF, «медленно, но далеко» | не задавать самому: `applyRange(c)` ставит общий для сети (сейчас SF10, `kLongRange = true` в `config.h`); разные SF друг друга не слышат |
 | `ackWaitMs` | 400 | сколько лист ждёт ответ | при SF10 - 2000, как в `Gateway` |
 | `txPowerDbm` | 14 | мощность | на столе -9, на показе 14 (больше нельзя по закону) |
 | `syncWord` | 0x25 | синхрослово сети | не менять |

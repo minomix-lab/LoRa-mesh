@@ -26,6 +26,5 @@ constexpr int OLED_SCL = 17;
 constexpr uint8_t OLED_ADDRESS = 0x3C;
 
 constexpr uint16_t DEVICE_ID = 5;
-constexpr bool LONG_RANGE = true;  // Как в Gateway.
-constexpr int8_t TX_POWER_DBM = LONG_RANGE ? 14 : -9;  // Как в Gateway, Node и Leaf.
+// SF и мощность - общие для всей сети: kLongRange в LoRaMesh/src/config.h.
 static_assert(DEVICE_ID > 0 && DEVICE_ID < 65535, "Нужен адрес устройства");

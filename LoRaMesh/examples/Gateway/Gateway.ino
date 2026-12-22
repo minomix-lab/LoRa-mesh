@@ -25,10 +25,8 @@
 // шлюз могут лежать рядом, а путь всё равно «лист - узел - шлюз».
 // Включается настройкой LEAF_FAR или тумблером (FAR_SWITCH_PIN) на ходу.
 //
-// LONG_RANGE - настройки для проверки дальности: см. такой же блок в
-// примере Leaf. Должен совпадать у шлюза, листа и узла (пример Node),
-// иначе они не слышат друг друга. Примеры StandLeaf, StandNode - с обычными
-// настройками (LONG_RANGE = false).
+// Дальность (SF и мощность) - одна настройка на всю сеть: kLongRange в
+// LoRaMesh/src/config.h. Поменяли - прошейте заново все платы.
 
 #include <LoRaMesh.h>
 #include <status_screen.h>
@@ -50,10 +48,6 @@ using namespace loramesh;
 
 // ---- Настройки этой платы ----
 const uint16_t DEVICE_ID = 2;     // номер шлюза (у каждой платы свой)
-// Дальность: true - SF10 и 14 дБм (как в примере Leaf), false - обычные
-// настройки: SF7, -9 дБм для стола.
-const bool LONG_RANGE = true;
-const int8_t TX_POWER_DBM = LONG_RANGE ? 14 : -9;  // 14 дБм = 25 мВт - разрешённый предел
 // Как часто спрашивать сервер о командах. По умолчанию в библиотеке 30 с;
 // для показа 5 с: текст с панели появляется на матрице почти сразу. Эфир
 // это не занимает - опрос идёт по Wi-Fi или кабелю.
@@ -71,12 +65,8 @@ const int8_t FAR_SWITCH_PIN = 41;  // ничего не подключено - �
 Config makeConfig() {
     Config c;
     c.deviceId = DEVICE_ID;
-    c.txPowerDbm = TX_POWER_DBM;
+    applyRange(c);
     c.pollPeriodMs = POLL_PERIOD_MS;
-    if (LONG_RANGE) {
-        c.spreadingFactor = 10;  // пакет вшестеро дольше, но слышен на ~7,5 дБ слабее
-        c.ackWaitMs = 2000;      // лист ждёт ответ дольше: ответ тоже идёт дольше
-    }
     return c;
 }
 

@@ -14,11 +14,7 @@ using namespace loramesh;
 Config makeConfig() {
   Config c;
   c.deviceId = DEVICE_ID;
-  c.txPowerDbm = TX_POWER_DBM;
-  if (LONG_RANGE) {
-    c.spreadingFactor = 10;
-    c.ackWaitMs = 2000;
-  }
+  applyRange(c);
   return c;
 }
 

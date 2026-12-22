@@ -28,7 +28,8 @@ using namespace loramesh;
 
 // ---- Настройки этой платы ----
 const uint16_t DEVICE_ID = 1;     // у каждой платы свой: 1, 2, 3...
-const int8_t TX_POWER_DBM = -9;   // -9 - самая слабая (для проверки на столе); в сети - 14
+// Дальность (SF и мощность) - одна настройка на всю сеть: kLongRange в
+// LoRaMesh/src/config.h. Поменяли - прошейте заново все платы.
 // Датчики и кнопки стенда (-1 - не подключено).
 const int8_t LIGHT_PIN = 15;
 const bool LIGHT_INVERT = false;
@@ -46,7 +47,7 @@ const bool SIMULATE_FAR = false;
 Config makeConfig() {
     Config c;
     c.deviceId = DEVICE_ID;
-    c.txPowerDbm = TX_POWER_DBM;
+    applyRange(c);
     return c;
 }
 

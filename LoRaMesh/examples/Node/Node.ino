@@ -32,11 +32,8 @@ using namespace loramesh;
 
 // ---- Настройки этой платы ----
 const uint16_t DEVICE_ID = 1;     // у каждой платы свой: 1, 2, 3...
-// Дальность: true - SF10 и 14 дБм, как в примерах Leaf и Gateway (должно
-// совпадать у всех плат сети, иначе они не слышат друг друга); false -
-// SF7 и -9 дБм (самая слабая, для проверки на столе).
-const bool LONG_RANGE = true;
-const int8_t TX_POWER_DBM = LONG_RANGE ? 14 : -9;
+// Дальность (SF и мощность) - одна настройка на всю сеть: kLongRange в
+// LoRaMesh/src/config.h. Поменяли - прошейте заново все платы.
 // Только для проверки на столе: true - плата не слышит пакеты, пришедшие
 // прямо от отправителя, а только переданные кем-то дальше. Так плата
 // «стоит далеко», даже если лежит рядом. В настоящей сети - false.
@@ -45,11 +42,7 @@ const bool SIMULATE_FAR = false;
 Config makeConfig() {
     Config c;
     c.deviceId = DEVICE_ID;
-    c.txPowerDbm = TX_POWER_DBM;
-    if (LONG_RANGE) {
-        c.spreadingFactor = 10;  // как у Leaf и Gateway
-        c.ackWaitMs = 2000;
-    }
+    applyRange(c);
     return c;
 }
 

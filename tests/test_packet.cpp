@@ -202,6 +202,15 @@ void test_config_defaults_legal() {
     TEST_ASSERT_EQUAL(5 * 60000UL, c.sendPeriodMs);  // T_отпр
     TEST_ASSERT_EQUAL(256, Config::dedupSize);       // N_пам
     TEST_ASSERT_EQUAL(16, Config::leafSensors);      // N_дат
+    // Одна настройка дальности на всю сеть (ДЛ1).
+    applyRange(c, true);
+    TEST_ASSERT_EQUAL(10, c.spreadingFactor);
+    TEST_ASSERT_EQUAL(14, c.txPowerDbm);
+    TEST_ASSERT_EQUAL(2000, c.ackWaitMs);
+    applyRange(c, false);
+    TEST_ASSERT_EQUAL(Config().spreadingFactor, c.spreadingFactor);
+    TEST_ASSERT_EQUAL(-9, c.txPowerDbm);
+    TEST_ASSERT_EQUAL(Config().ackWaitMs, c.ackWaitMs);
     TEST_ASSERT_TRUE(c.leafCad);
     TEST_ASSERT_EQUAL(0, c.suppressCopies);
     TEST_ASSERT_FALSE(c.keepWithoutGateway);  // Р1: руководитель 21.12
