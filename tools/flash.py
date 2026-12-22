@@ -41,9 +41,9 @@ VARIANTS = {
     "selftest": ("T3S3_SelfTest", S3, {}, "LilyGo, самотест новой платы"),
     "show-gateway": ("Gateway", S3, {"DEVICE_ID": "2", "LEAF_FAR": "false"}, "ПОКАЗ: LilyGo, шлюз 2"),
     "show-matrix": ("MatrixNode", S3, {}, "ПОКАЗ: LilyGo с матрицей, узел 5"),
-    "show-leaf": ("StandLeaf", S3, {"DEVICE_ID": "1", "REAL_SLEEP": "false"}, "ПОКАЗ: LilyGo, лист 1 с датчиком BME280"),
+    "show-leaf": ("StandLeaf", S3, {"DEVICE_ID": "1", "REAL_SLEEP": "false", "SOIL_PIN": "-1"}, "ПОКАЗ: LilyGo, лист 1 с датчиком BME280"),
     "show-leaf-demo": ("Leaf", S3, {"DEVICE_ID": "1", "REAL_SLEEP": "false", "TABLE_SEND_S": "30", "SIMULATE_SENSOR_FAILURE": "false"}, "ПОКАЗ: LilyGo, лист 1 без датчика, замеры условные"),
-    "show-node3": ("StandNode", S3, {"DEVICE_ID": "3", "SIMULATE_FAR": "false", "LIGHT_PIN": "-1"}, "ПОКАЗ: LilyGo, узел 3 с датчиком BME280"),
+    "show-node3": ("StandNode", S3, {"DEVICE_ID": "3", "SIMULATE_FAR": "false", "LIGHT_PIN": "-1", "AIR_SENSOR": "false"}, "ПОКАЗ: LilyGo, узел 3"),
     "show-node4": ("Node", ESP8266, {"DEVICE_ID": "4", "SIMULATE_FAR": "false"}, "ПОКАЗ: ESP8266, узел 4"),
 }
 LIB_LOCK = threading.Lock()
