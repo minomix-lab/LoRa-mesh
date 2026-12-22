@@ -1,0 +1,139 @@
+"""Готовые прошивки для проверок: собрать заранее и загрузить одной командой.
+
+  flash.cmd                    - список прошивок и подключённых портов
+  flash.cmd build              - собрать все (в три потока), ничего не загружая
+  flash.cmd node4-8266 COM7    - загрузить; если прошивка устарела - сначала собрать
+
+Скетчи в проекте не меняются: настройка (номер платы, «стою далеко») правится
+в копии во временной папке. Пароль Wi-Fi шлюза берётся из secrets.h рядом со
+скетчем Gateway или из Documents/Arduino/Gateway; в проект он не попадает.
+"""
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+WORK = Path(tempfile.gettempdir()) / "LoRaMesh-flash"
+S3 = "esp32:esp32:lilygo_t3s3:CDCOnBoot=cdc,Revision=Radio_SX1262"
+ESP8266 = "esp8266:esp8266:nodemcuv2"
+
+# имя: (скетч, плата, замены настроек, пояснение)
+VARIANTS = {
+    "node1": ("Node", S3, {"DEVICE_ID": "1", "SIMULATE_FAR": "false"}, "LilyGo, узел 1"),
+    "node3-far": ("Node", S3, {"DEVICE_ID": "3", "SIMULATE_FAR": "true"}, "LilyGo, узел 3, «стою далеко»"),
+    "leaf": ("Leaf", S3, {"DEVICE_ID": "1", "REAL_SLEEP": "false"}, "LilyGo, лист 1"),
+    "gateway": ("Gateway", S3, {"DEVICE_ID": "2", "LEAF_FAR": "false"}, "LilyGo, шлюз 2"),
+    "gateway-far": ("Gateway", S3, {"DEVICE_ID": "2", "LEAF_FAR": "true"}, "LilyGo, шлюз 2, листы слышит только через узел"),
+    "node4-8266": ("Node", ESP8266, {"DEVICE_ID": "4", "SIMULATE_FAR": "false"}, "ESP8266, узел 4"),
+    "leaf6-8266": ("Leaf", ESP8266, {"DEVICE_ID": "6", "REAL_SLEEP": "false"}, "ESP8266, лист 6, сон понарошку"),
+    "leaf6-8266-sleep": ("Leaf", ESP8266, {"DEVICE_ID": "6", "REAL_SLEEP": "true"}, "ESP8266, лист 6, настоящий сон (провод D0-RST)"),
+}
+
+
+def set_constants(text, values):
+    """Заменить значения «const ... ИМЯ = ...;». Нет такой строки - ошибка."""
+    for name, value in values.items():
+        text, n = re.subn(rf"^(const \w+ {name} = )[^;]+;", rf"\g<1>{value};", text, flags=re.M)
+        if n != 1:
+            raise SystemExit(f"в скетче не нашлась настройка {name}")
+    return text
+
+
+def secrets_file():
+    for p in (ROOT / "LoRaMesh/examples/Gateway/secrets.h",
+              Path.home() / "Documents/Arduino/Gateway/secrets.h"):
+        if p.exists():
+            return p
+    return None
+
+
+def cli():
+    for base in (os.environ.get("LOCALAPPDATA", "") + r"\Programs", os.environ.get("ProgramFiles", "")):
+        p = Path(base) / r"Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe"
+        if p.exists():
+            break
+    else:
+        p = "arduino-cli"
+    cfg = Path.home() / ".arduinoIDE/arduino-cli.yaml"
+    return [str(p)] + (["--config-file", str(cfg)] if cfg.exists() else [])
+
+
+def prepare(name):
+    """Копия скетча с настройками. Возвращает (папка скетча, папка сборки, отпечаток)."""
+    sketch, board, values, _ = VARIANTS[name]
+    src = ROOT / "LoRaMesh/examples" / sketch
+    files = {p.name: p.read_bytes() for p in sorted(src.iterdir()) if p.is_file() and p.name != "secrets.h"}
+    main = sketch + ".ino"
+    files[main] = set_constants(files[main].decode("utf-8"), values).encode("utf-8")
+    if sketch == "Gateway" and secrets_file():
+        files["secrets.h"] = secrets_file().read_bytes()
+    h = hashlib.sha256(board.encode())
+    for p in sorted((ROOT / "LoRaMesh/src").iterdir()):
+        h.update(p.name.encode() + p.read_bytes())
+    for n, data in sorted(files.items()):
+        h.update(n.encode() + data)
+    dst = WORK / name / sketch
+    dst.mkdir(parents=True, exist_ok=True)
+    for old in dst.iterdir():
+        if old.name not in files:
+            old.unlink()
+    for n, data in files.items():  # не трогать время неизменных файлов - меньше пересборки
+        if not (dst / n).exists() or (dst / n).read_bytes() != data:
+            (dst / n).write_bytes(data)
+    return dst, WORK / name / "build", h.hexdigest()
+
+
+def build(name, jobs=0):
+    sketch, board, _, note = VARIANTS[name]
+    folder, out, mark = prepare(name)
+    stamp = WORK / name / "stamp.txt"
+    if stamp.exists() and stamp.read_text() == mark and (out / (sketch + ".ino.bin")).exists():
+        print(f"{name}: готова ({note})", flush=True)
+        return True
+    stamp.unlink(missing_ok=True)
+    print(f"{name}: собираю ({note})...", flush=True)
+    r = subprocess.run(cli() + ["compile", "--jobs", str(jobs), "-b", board, "--library", str(ROOT / "LoRaMesh"),
+                                "--build-path", str(out), str(folder)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode:
+        print(f"{name}: НЕ СОБРАЛАСЬ\n{(r.stdout + r.stderr)[-3000:]}", flush=True)
+        return False
+    stamp.write_text(mark)
+    print(f"{name}: собрана", flush=True)
+    return True
+
+
+def main(argv):
+    if argv and argv[0] == "build":
+        names = argv[1:] or list(VARIANTS)
+        if any(n not in VARIANTS for n in names):
+            raise SystemExit("нет такой прошивки, список - flash.cmd без слов")
+        with ThreadPoolExecutor(3) as pool:  # больше трёх сборок мешают друг другу
+            ok = all(list(pool.map(lambda n: build(n, 4), names)))
+        print("ВСЕ ПРОШИВКИ ГОТОВЫ" if ok else "ЕСТЬ ОШИБКИ - отправьте этот текст Claude")
+        return 0 if ok else 1
+    if len(argv) == 2 and argv[0] in VARIANTS and re.fullmatch(r"COM\d+", argv[1], re.I):
+        name, port = argv[0], argv[1].upper()
+        if not build(name):
+            return 1
+        r = subprocess.run(cli() + ["upload", "-b", VARIANTS[name][1], "-p", port,
+                                    "--input-dir", str(WORK / name / "build"), str(WORK / name / VARIANTS[name][0])])
+        print(f"{name} загружена в {port}" if r.returncode == 0 else
+              "НЕ ЗАГРУЗИЛАСЬ: закройте монитор порта и проверьте номер порта")
+        return r.returncode
+    print("Загрузить: flash.cmd <прошивка> <порт>, например flash.cmd node4-8266 COM7\n\nПрошивки:")
+    for n, v in VARIANTS.items():
+        print(f"  {n:18} {v[3]}")
+    print("\nПодключённые платы:", flush=True)
+    subprocess.run(cli() + ["board", "list"])
+    return 0 if not argv else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
