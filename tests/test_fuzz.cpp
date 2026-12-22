@@ -564,8 +564,7 @@ void runLeafFrom(FakeStorage& storage, uint32_t& restored) {
 // включения или с уцелевшим состоянием.
 void test_leaf_state_garbage() {
     constexpr size_t kSize = LeafState::kStoredSize;
-    // Сумма - последнее поле, за ней 2 байта выравнивания (замеры по 4 байта).
-    constexpr size_t kCrcAt = kSize - 4;
+    constexpr size_t kCrcAt = LeafState::kCrcOffset;
     constexpr uint32_t kTries = 3000;
     uint32_t restored = 0, forged = 0;
     for (uint32_t i = 0; i < kTries; ++i) {

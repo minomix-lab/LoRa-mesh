@@ -26,9 +26,9 @@ static bool sameMeasurement(const LeafMeasurement& a, const LeafMeasurement& b) 
     return true;
 }
 
-// Состояние помещается в память во сне ESP32 (RtcStorage::kCapacity = 2048).
+// Состояние помещается в память во сне ESP32 (RtcStorage::kCapacity = 3072).
 void test_fits_rtc_memory() {
-    TEST_ASSERT_TRUE(LeafState::kStoredSize <= 2048);
+    TEST_ASSERT_TRUE(LeafState::kStoredSize <= 3072);
 }
 
 // Первое включение: памяти нет - чистое состояние, номер пакета случайный.
@@ -162,6 +162,62 @@ void test_overflow_evicts_oldest() {
     TEST_ASSERT_EQUAL(2, s.lostCount());
     TEST_ASSERT_EQUAL_UINT32(2, s.at(0).time);          // 0 и 1 вытеснены
     TEST_ASSERT_EQUAL_UINT32(n + 1, s.at(n - 1).time);  // новейший - последний
+}
+
+// Р3: замеры лежат в настоящей ширине датчиков. Сколько влезает, зависит от
+// датчиков; значения (со знаком, «нет значения») и порядок переживают круг
+// по буферу и сон.
+void test_capacity_by_sensor_width() {
+    FakeTime t;
+    FakeClock clock(t);
+    FakeStorage st;
+    Config cfg;
+    uint16_t codes[LeafState::kSensors];
+    uint8_t widths[LeafState::kSensors];
+    for (uint8_t w = 1; w <= 4; ++w) {
+        const uint8_t counts[] = {1, 3, 16};
+        for (uint8_t n : counts) {
+            for (uint8_t i = 0; i < n; ++i) {
+                codes[i] = static_cast<uint16_t>(100 + i);
+                widths[i] = w;
+            }
+            LeafState s;
+            s.reset(clock, cfg);
+            TEST_ASSERT_TRUE(s.setSensors(codes, widths, n));
+            size_t want = Config::leafBufferBytes / (5u + static_cast<size_t>(n) * w);
+            if (want > LeafState::kBufferSize) want = LeafState::kBufferSize;
+            TEST_ASSERT_EQUAL(want, s.capacity());
+            const int32_t top = 100 << (8 * (w - 1));  // -1 (одни единицы) не попадается
+            const auto value = [&](size_t k, uint8_t i) {
+                return static_cast<int32_t>((k + i) % 2 ? -(top - static_cast<int32_t>(k % 50) - i)
+                                                        : top - static_cast<int32_t>(k % 50) - i);
+            };
+            const size_t total = want + 7;  // 7 самых старых вытеснены
+            for (size_t k = 0; k < total; ++k) {
+                LeafMeasurement m;
+                m.time = static_cast<uint32_t>(k);
+                m.flags = k % 3 ? LeafMeasurement::TimeExact : 0;
+                m.present = 0xFFFF;
+                for (uint8_t i = 0; i < n; ++i) m.value[i] = value(k, i);
+                if (k % 5 == 0) m.present = 0xFFFE;  // первый датчик не ответил
+                s.push(m);
+            }
+            TEST_ASSERT_TRUE(s.full());
+            TEST_ASSERT_EQUAL(7, s.lostCount());
+            s.save(st);
+            LeafState b;
+            TEST_ASSERT_TRUE(b.load(st, clock, cfg) == LeafState::LoadResult::Restored);
+            TEST_ASSERT_EQUAL(want, b.count());
+            for (size_t j = 0; j < want; ++j) {
+                const size_t k = j + 7;
+                const LeafMeasurement m = b.at(j);
+                TEST_ASSERT_EQUAL_UINT32(k, m.time);
+                TEST_ASSERT_TRUE((m.flags != 0) == (k % 3 != 0));
+                TEST_ASSERT_TRUE(((m.present & 1u) != 0) == (k % 5 != 0));
+                for (uint8_t i = 1; i < n; ++i) TEST_ASSERT_EQUAL(value(k, i), m.value[i]);
+            }
+        }
+    }
 }
 
 // Стереть отправленные: уходят самые старые, порядок остальных сохраняется.
@@ -303,6 +359,7 @@ int main() {
     RUN_TEST(test_random_seq_differs);
     RUN_TEST(test_other_version_gives_clean_state);
     RUN_TEST(test_overflow_evicts_oldest);
+    RUN_TEST(test_capacity_by_sensor_width);
     RUN_TEST(test_drop_oldest);
     RUN_TEST(test_seq_grows_across_sleeps);
     RUN_TEST(test_commands_ring);

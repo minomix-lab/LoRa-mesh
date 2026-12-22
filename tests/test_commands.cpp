@@ -183,6 +183,8 @@ void test_period_limits() {
     TEST_ASSERT_FALSE(commandPeriodSec(makeCommand(2, dayPlus, 4), sec));
     TEST_ASSERT_FALSE(commandPeriodSec(makeCommand(2, nullptr, 0), sec));
     TEST_ASSERT_FALSE(commandPeriodSec(makeCommand(2, five, 5), sec));
+    const uint8_t p15[] = {15};  // Н-18: не кратно 10 с
+    TEST_ASSERT_FALSE(commandPeriodSec(makeCommand(2, p15, 1), sec));
 }
 
 void test_sensor_value() {
@@ -292,6 +294,37 @@ void test_leaf_bad_value() {
     TEST_ASSERT_EQUAL(1, b.heard.n);
     TEST_ASSERT_TRUE(b.heard.status[0] == CommandStatus::BadValue);
     TEST_ASSERT_EQUAL_UINT32(Config().sendPeriodMs, b.leaf->sendPeriodMs());
+}
+
+// Н-18 и Э-08: период замеров больше 2550 с, период не кратный 10 с и период
+// отправки короче T_отпр.мин - «неверное значение», прежний период цел.
+void test_leaf_period_rules() {
+    struct Case { uint16_t code; uint16_t sec; bool ok; };
+    const uint32_t least = Bench().leaf->minSendPeriodSec();
+    TEST_ASSERT_EQUAL(14, least);  // 3 × 438 мс / 10 % у заглушки радио
+    const Case cases[] = {
+        {CommandCode::SetSamplePeriod, 2550, true},  {CommandCode::SetSamplePeriod, 2560, false},
+        {CommandCode::SetSamplePeriod, 65, false},   {CommandCode::SetSamplePeriod, 10, true},
+        {CommandCode::SetSendPeriod, 125, false},    {CommandCode::SetSendPeriod, 10, false},
+        {CommandCode::SetSendPeriod, 20, true},      {CommandCode::SetSendPeriod, 3600, true},
+    };
+    uint16_t id = 300;
+    for (const Case& k : cases) {
+        Bench b;
+        const uint8_t v[] = {static_cast<uint8_t>(k.sec), static_cast<uint8_t>(k.sec >> 8)};
+        const bool sample = k.code == CommandCode::SetSamplePeriod;
+        const uint32_t was = sample ? Config().measurePeriodMs : Config().sendPeriodMs;
+        b.command(kLeafId, id++, k.code, v, 2);
+        b.session();
+        TEST_ASSERT_EQUAL(1, b.heard.n);
+        TEST_ASSERT_TRUE(b.heard.status[0] == (k.ok ? CommandStatus::Done : CommandStatus::BadValue));
+        const uint32_t now = sample ? b.leaf->measurePeriodMs() : b.leaf->sendPeriodMs();
+        TEST_ASSERT_EQUAL_UINT32(k.ok ? k.sec * 1000UL : was, now);
+    }
+    // SF10 (передачи дольше) - и наименьший период длиннее.
+    FakeMedium::airScale = 5;
+    TEST_ASSERT_EQUAL(66, Bench().leaf->minSendPeriodSec());
+    FakeMedium::airScale = 1;
 }
 
 // Н-08: неизвестная команда - «не поддерживается»; команда разработчика
@@ -1158,6 +1191,7 @@ int main() {
     RUN_TEST(test_leaf_send_period_command);
     RUN_TEST(test_leaf_measure_period_command);
     RUN_TEST(test_leaf_bad_value);
+    RUN_TEST(test_leaf_period_rules);
     RUN_TEST(test_leaf_unknown_code);
     RUN_TEST(test_leaf_user_command_handler);
     RUN_TEST(test_leaf_repeat_not_executed);

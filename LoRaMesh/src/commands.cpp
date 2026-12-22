@@ -19,7 +19,7 @@ bool readUintLE(const uint8_t* v, size_t len, uint32_t& out) {
 bool commandPeriodSec(const Command& c, uint32_t& sec) {
     uint32_t v = 0;
     if (!readUintLE(c.value, c.valueLen, v)) return false;
-    if (v < kMinPeriodSec || v > kMaxPeriodSec) return false;
+    if (v < kMinPeriodSec || v > kMaxPeriodSec || v % kPeriodStepSec != 0) return false;
     sec = v;
     return true;
 }
