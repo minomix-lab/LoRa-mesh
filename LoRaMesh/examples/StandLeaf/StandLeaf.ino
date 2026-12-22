@@ -40,8 +40,8 @@ const bool REAL_SLEEP = false;   // см. выше
 // Без аккумулятора, от USB, плата меряет на этом выводе случайное
 // напряжение и может решить, что батарея села, - тогда радио не включится.
 const bool HAVE_BATTERY = false;
-// Датчик почвы: вывод и калибровка (см. выше). -1 - датчика почвы нет.
-const int8_t SOIL_PIN = 16;
+// Датчик почвы: вывод и калибровка (см. выше), например 16. -1 - датчика почвы нет.
+const int8_t SOIL_PIN = -1;
 // Датчик BME280/BMP280: выводы экрана (18, 17) на гребёнку не выведены.
 const int8_t AIR_SDA = 40;
 const int8_t AIR_SCL = 39;
@@ -372,7 +372,7 @@ void loop() {
         printValue("температура", values[0], 2, "°C", present & 0x1, leaf.sensorOn(0));
         printValue(", влажность", values[1], 2, "%", present & 0x2, leaf.sensorOn(1));
         printValue(", давление", values[2], 1, "гПа", present & 0x4, leaf.sensorOn(2));
-        printValue(", почва", values[3], 0, "%", present & 0x8, leaf.sensorOn(3));
+        if (SOIL_PIN >= 0) printValue(", почва", values[3], 0, "%", present & 0x8, leaf.sensorOn(3));
         Serial.println();
         for (uint8_t i = 0; i < 4; i++) lastValues[i] = values[i];
         lastPresent = present ? present : 0x100;  // 0x100 - замер был, но все датчики молчат
