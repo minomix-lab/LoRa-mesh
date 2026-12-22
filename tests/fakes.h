@@ -274,7 +274,7 @@ public:
     uint8_t* raw() { return mem_; }
 
 private:
-    uint8_t mem_[2048] = {};  // как RtcStorage::kCapacity на ESP32
+    uint8_t mem_[3072] = {};  // как RtcStorage::kCapacity на ESP32
     bool has_ = false;
 };
 

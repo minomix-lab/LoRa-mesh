@@ -200,7 +200,8 @@ void test_config_defaults_legal() {
     TEST_ASSERT_TRUE(c.airtimePercent <= 10);
     TEST_ASSERT_EQUAL(7, c.spreadingFactor);
     TEST_ASSERT_EQUAL(5 * 60000UL, c.sendPeriodMs);  // T_отпр
-    TEST_ASSERT_EQUAL(64, Config::dedupSize);        // N_пам
+    TEST_ASSERT_EQUAL(256, Config::dedupSize);       // N_пам
+    TEST_ASSERT_EQUAL(16, Config::leafSensors);      // N_дат
     TEST_ASSERT_TRUE(c.leafCad);
     TEST_ASSERT_EQUAL(0, c.suppressCopies);
     TEST_ASSERT_FALSE(c.keepWithoutGateway);  // Р1: руководитель 21.12

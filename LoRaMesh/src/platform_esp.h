@@ -29,7 +29,7 @@ public:
     // (счётчик пробуждений, часы, остаток длинного сна), 8 - заголовок блока.
     static constexpr size_t kCapacity = 480;
 #else
-    static constexpr size_t kCapacity = 2048;  // байт из 8 КБ памяти часов ESP32
+    static constexpr size_t kCapacity = 3072;  // байт из 8 КБ памяти часов ESP32
 #endif
     bool load(void* data, size_t size) override;
     void save(const void* data, size_t size) override;
@@ -76,7 +76,7 @@ void espCancelSleepWarning();
 
 // Память листа (leaf_state.h) обязана помещаться в память во сне.
 static_assert(LeafState::kStoredSize <= RtcStorage::kCapacity,
-              "состояние листа не влезает в память во сне: уменьшите N_буф или leafSensors");
+              "состояние листа не влезает в память во сне: уменьшите leafBufferBytes");
 
 }  // namespace loramesh
 

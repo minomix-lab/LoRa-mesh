@@ -153,12 +153,20 @@ struct Config {
     uint8_t sendAttempts = 3;  // N_попыт
     uint8_t cadAttempts = 5;   // N_CAD
     // Размеры таблиц - постоянные: память выделяется при сборке.
-    static constexpr size_t dedupSize = 64;      // N_пам
-#if defined(ESP8266)
-    // У ESP8266 память во сне - всего 512 байт, 64 замера в неё не влезают.
-    static constexpr size_t leafBufferSize = 16; // N_буф
-#else
+    // N_пам >= 1,6 × (устройств в сети) × t_пам / T_отпр: 256 хватает на 50
+    // устройств с отправкой раз в 5 мин и на 5 устройств раз в 30 с. 3 КБ.
+    static constexpr size_t dedupSize = 256;     // N_пам
+    // N_буф - наибольшее число замеров в памяти листа. Сколько поместится на
+    // самом деле, зависит от датчиков: замер занимает 5 байт + значения в
+    // настоящей ширине, а места под замеры - leafBufferBytes
+    // (LeafState::capacity()).
     static constexpr size_t leafBufferSize = 64; // N_буф
+#if defined(ESP8266)
+    // Память во сне - 512 байт: 2 датчика по 2 байта - 39 замеров, 16 датчиков - 9.
+    static constexpr size_t leafBufferBytes = 352;
+#else
+    // 16 датчиков по 2 байта - все 64 замера; 16 по 4 байта - 37.
+    static constexpr size_t leafBufferBytes = 2560;
 #endif
     static constexpr size_t mailboxSize = 8;     // N_ящ
     // Сколько соседей-листов узел помнит для почтовых ящиков (в заметке
@@ -174,10 +182,7 @@ struct Config {
     static constexpr size_t commandMemory = 8;   // N_ком
     static constexpr size_t rxQueueSize = 8;     // N_оч
     static constexpr size_t maxSensors = 16;     // N_дат
-    // Сколько датчиков лист хранит в памяти во сне (отдельного имени в
-    // заметке нет, это часть N_дат): 64 замера по 16 датчиков заняли бы
-    // больше 4 КБ памяти часов, по 4 датчика - около 1,6 КБ.
-    static constexpr size_t leafSensors = 4;
+    static constexpr size_t leafSensors = maxSensors;  // у листа столько же
     // Сколько пакетов ждут передачи дальше. В заметке отдельного имени
     // нет, взято как N_оч.
     static constexpr size_t forwardQueueSize = 8;

@@ -109,6 +109,13 @@ uint32_t Leaf::sendPeriodMs() const {
     return battery_ == BatteryState::Low ? t * 2 : t;
 }
 
+uint32_t Leaf::minSendPeriodSec() {
+    const uint32_t percent = cfg_.airtimePercent;
+    if (percent == 0 || percent >= 100) return 0;  // доля не ограничена
+    const uint32_t air = cfg_.sendAttempts * radio_.airTimeMs(kMaxPacket);
+    return (air * 100 / percent + 999) / 1000;
+}
+
 uint32_t Leaf::nowSec() { return timeSec_ + (clock_.nowMs() - baseMs_) / 1000; }
 
 bool Leaf::measureDue() {
@@ -207,7 +214,8 @@ uint32_t Leaf::nextSendSec() {
 bool Leaf::sendDue() {
     if (state_.count() == 0) return false;
     if (state_.sendNow()) return true;  // Н-09: внеочередной замер - сразу отправить
-    if (state_.count() >= LeafState::kBufferSize - LeafState::kBufferSize / 8) return true;
+    const size_t cap = state_.capacity();
+    if (!state_.lastSendFailed() && state_.count() >= cap - cap / 8) return true;  // В-20
     const uint32_t last = state_.lastSendSec();
     const uint32_t now = nowSec();
     if (last == 0 || last > now) return true;  // не отправлял или часы ушли назад
@@ -225,6 +233,7 @@ bool Leaf::startSession() {
     }
     if (!radioOn_) {
         if (!radio_.begin()) {
+            state_.setLastSendFailed(true);
             ++stats_.txErrors;
             notify(LeafEvent::TxError, 0);
             result_ = SessionResult::TxError;
@@ -235,6 +244,7 @@ bool Leaf::startSession() {
     const uint32_t now = nowSec();
     state_.setLastSendSec(now != 0 ? now : 1);  // 0 значит «не отправлял»
     state_.setSendNow(false);
+    state_.setLastSendFailed(true);  // пока сеанс не удался (сброс посреди него - тоже неудача)
     clearResults();
     resultTx_ = false;
     waitMore_ = false;
@@ -270,11 +280,11 @@ bool Leaf::buildPacket() {
         maxSamples = (kMaxPacket - fixed) / perSample;
     if (maxSamples == 0) return false;
 
-    const LeafMeasurement& first = state_.at(0);
+    const LeafMeasurement first = state_.at(0);
     const uint16_t exactFlag = first.flags & LeafMeasurement::TimeExact;
     uint16_t step = roundStep(measurePeriodMs() / 1000);
     if (n >= 2) {
-        const LeafMeasurement& second = state_.at(1);
+        const LeafMeasurement second = state_.at(1);
         const uint32_t diff = second.time - first.time;
         if ((second.flags & LeafMeasurement::TimeExact) == exactFlag && second.time >= first.time &&
             diff >= 5 && diff < 2555)
@@ -282,7 +292,7 @@ bool Leaf::buildPacket() {
     }
     size_t k = 1;
     while (k < n && k < maxSamples) {
-        const LeafMeasurement& m = state_.at(k);
+        const LeafMeasurement m = state_.at(k);
         if ((m.flags & LeafMeasurement::TimeExact) != exactFlag) break;
         const uint32_t expected = first.time + static_cast<uint32_t>(k) * step;
         const int32_t off = static_cast<int32_t>(m.time - expected);
@@ -308,7 +318,7 @@ bool Leaf::buildPacket() {
     if (!writer_.begin(h, batteryLevel(), firstTime, step, static_cast<uint8_t>(k))) return false;
     for (uint8_t s = 0; s < sensors; ++s) {
         for (size_t i = 0; i < k; ++i) {
-            const LeafMeasurement& m = state_.at(i);
+            const LeafMeasurement m = state_.at(i);
             values_[i] = m.value[s];
             present_[i] = (m.present >> s) & 1u;
         }
@@ -482,7 +492,7 @@ void Leaf::executeDefault(const Command& c, CommandReply& reply) {
     switch (c.code) {
         case CommandCode::SetSamplePeriod: {
             uint32_t sec = 0;
-            if (!commandPeriodSec(c, sec)) break;
+            if (!commandPeriodSec(c, sec) || sec > kMaxMeasurePeriodSec) break;  // Н-18
             state_.setMeasurePeriodMs(sec * 1000);  // Н-10: хранится в памяти во сне
             // Со следующего сна: следующий замер - не позже чем через новый период.
             const uint32_t now = nowSec();
@@ -492,7 +502,7 @@ void Leaf::executeDefault(const Command& c, CommandReply& reply) {
         }
         case CommandCode::SetSendPeriod: {
             uint32_t sec = 0;
-            if (!commandPeriodSec(c, sec)) break;
+            if (!commandPeriodSec(c, sec) || sec < minSendPeriodSec()) break;  // Э-08
             state_.setSendPeriodMs(sec * 1000);  // следующая отправка - по новому периоду
             return;
         }
@@ -666,17 +676,16 @@ void Leaf::applyTime(uint32_t unixSec, size_t ackLen) {
     const bool jump = absDelta > static_cast<int64_t>(cfg_.roleSwitchDelayMs / 1000);
     const uint32_t lastSync = state_.lastSyncSec();
     for (size_t i = 0; i < state_.count(); ++i) {
-        LeafMeasurement& m = state_.at(i);
+        const LeafMeasurement m = state_.at(i);
         int64_t t = m.time;
         if ((m.flags & LeafMeasurement::TimeExact) == 0) {
             t += delta;  // свои часы -> точное время
-            m.flags |= LeafMeasurement::TimeExact;
         } else if (jump && lastSync != 0 && m.time > lastSync && own > lastSync) {
             t += delta * static_cast<int64_t>(m.time - lastSync) / static_cast<int64_t>(own - lastSync);
         } else {
             continue;
         }
-        m.time = t > 0 ? static_cast<uint32_t>(t) : 0;
+        state_.setTime(i, t > 0 ? static_cast<uint32_t>(t) : 0, true);
     }
     if (!exact_ || jump) {  // расписание - на новые часы
         const int64_t start = static_cast<int64_t>(state_.startSec()) + delta;
@@ -701,6 +710,7 @@ void Leaf::applyTime(uint32_t unixSec, size_t ackLen) {
 
 SessionResult Leaf::finish(SessionResult r) {
     result_ = r;
+    state_.setLastSendFailed(r != SessionResult::Delivered);
     phase_ = Phase::Done;
     state_.save(storage_);
     return r;

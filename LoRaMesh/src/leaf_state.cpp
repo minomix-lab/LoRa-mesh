@@ -2,14 +2,20 @@
 
 #include <string.h>
 
+#include "bytes.h"
 #include "commands.h"
+#include "packet.h"
 
 namespace loramesh {
 
+using bytes::get32;
+using bytes::put32;
+
 static_assert(LeafState::kBufferSize > 0 && LeafState::kBufferSize <= 65535, "N_буф: от 1 до 65535");
 static_assert(LeafState::kCommands > 0 && LeafState::kCommands <= 255, "N_ком: от 1 до 255");
-static_assert(LeafState::kSensors > 0 && LeafState::kSensors <= 8,
-              "leafSensors: от 1 до 8 (выключенные датчики - 8 бит)");
+static_assert(LeafState::kSensors > 0 && LeafState::kSensors <= 16,
+              "leafSensors: от 1 до 16 (выключенные датчики - 16 бит)");
+static_assert(Config::leafBufferBytes >= 5 + 4 * LeafState::kSensors, "места меньше чем на один замер");
 
 namespace {
 
@@ -52,7 +58,6 @@ bool periodOk(uint32_t ms, uint32_t cfgMs) {
 // Поля, которые не может испортить сама программа: защита на случай,
 // если испорченные байты случайно дали верную сумму.
 bool LeafState::valid(const Config& cfg) const {
-    if (d_.head >= kBufferSize || d_.count > kBufferSize) return false;
     // Период 0 - лист просыпался бы каждую секунду; 49 суток - молчал бы (T2).
     if (!periodOk(d_.measurePeriodMs, cfg.measurePeriodMs) || !periodOk(d_.sendPeriodMs, cfg.sendPeriodMs))
         return false;
@@ -64,7 +69,19 @@ bool LeafState::valid(const Config& cfg) const {
     for (uint8_t i = 0; i < d_.sensorCount; ++i) {
         if (d_.sensorWidth[i] < 1 || d_.sensorWidth[i] > 4) return false;
     }
-    return true;
+    // Место замеров зависит от ширин датчиков, поэтому после них.
+    return d_.head < capacity() && d_.count <= capacity();
+}
+
+size_t LeafState::recordSize() const {
+    size_t n = kRecordHead;
+    for (uint8_t i = 0; i < d_.sensorCount; ++i) n += d_.sensorWidth[i];
+    return n;
+}
+
+size_t LeafState::capacity() const {
+    const size_t n = kBufferBytes / recordSize();
+    return n < kBufferSize ? n : kBufferSize;
 }
 
 LeafState::LoadResult LeafState::load(IStorage& storage, IClock& clock, const Config& cfg) {
@@ -116,24 +133,57 @@ bool LeafState::setSensors(const uint16_t* codes, const uint8_t* widths, uint8_t
 
 bool LeafState::push(const LeafMeasurement& m) {
     bool fit = true;
-    if (d_.count == kBufferSize) {  // В-03: вытеснить самый старый
-        d_.head = static_cast<uint16_t>((d_.head + 1) % kBufferSize);
+    if (full()) {  // В-03: вытеснить самый старый
+        d_.head = static_cast<uint16_t>((d_.head + 1) % capacity());
         --d_.count;
         if (d_.lost != UINT32_MAX) ++d_.lost;
         fit = false;
     }
-    d_.buf[(d_.head + d_.count) % kBufferSize] = m;
+    uint8_t* p = d_.buf + recordAt(d_.count);
+    put32(p, m.time);
+    p[4] = static_cast<uint8_t>(m.flags);
+    p += kRecordHead;
+    for (uint8_t s = 0; s < d_.sensorCount; ++s) {
+        const uint8_t w = d_.sensorWidth[s];
+        const uint32_t none = noValueRaw(w);
+        uint32_t v = static_cast<uint32_t>(m.value[s]) & none;
+        if (((m.present >> s) & 1u) == 0) v = none;
+        else if (v == none) v = none - 1;  // как в пакете: не спутать с «нет значения»
+        for (uint8_t b = 0; b < w; ++b) *p++ = static_cast<uint8_t>(v >> (8 * b));
+    }
     ++d_.count;
     return fit;
 }
 
-const LeafMeasurement& LeafState::at(size_t i) const {
-    return d_.buf[(d_.head + i) % kBufferSize];
+LeafMeasurement LeafState::at(size_t i) const {
+    LeafMeasurement m;
+    const uint8_t* p = d_.buf + recordAt(i);
+    m.time = get32(p);
+    m.flags = p[4];
+    p += kRecordHead;
+    for (uint8_t s = 0; s < d_.sensorCount; ++s) {
+        const uint8_t w = d_.sensorWidth[s];
+        const uint32_t none = noValueRaw(w);
+        uint32_t v = 0;
+        for (uint8_t b = 0; b < w; ++b) v |= static_cast<uint32_t>(*p++) << (8 * b);
+        if (v == none) continue;  // «нет значения»
+        if (((v >> (8 * w - 1)) & 1u) != 0) v |= ~none;  // знак
+        m.value[s] = static_cast<int32_t>(v);
+        m.present = static_cast<uint16_t>(m.present | (1u << s));
+    }
+    return m;
+}
+
+void LeafState::setTime(size_t i, uint32_t time, bool exact) {
+    uint8_t* p = d_.buf + recordAt(i);
+    put32(p, time);
+    p[4] = static_cast<uint8_t>(exact ? (p[4] | LeafMeasurement::TimeExact)
+                                      : (p[4] & ~LeafMeasurement::TimeExact));
 }
 
 void LeafState::dropOldest(size_t n) {
     if (n > d_.count) n = d_.count;
-    d_.head = static_cast<uint16_t>((d_.head + n) % kBufferSize);
+    d_.head = static_cast<uint16_t>((d_.head + n) % capacity());
     d_.count = static_cast<uint16_t>(d_.count - n);
 }
 
@@ -162,8 +212,8 @@ bool LeafState::commandDone(uint16_t id, CommandStatus* status) const {
 
 void LeafState::setSensorOn(uint8_t i, bool on) {
     if (i >= kSensors) return;
-    const uint8_t bit = static_cast<uint8_t>(1u << i);
-    d_.sensorsOff = static_cast<uint8_t>(on ? (d_.sensorsOff & ~bit) : (d_.sensorsOff | bit));
+    const uint16_t bit = static_cast<uint16_t>(1u << i);
+    d_.sensorsOff = static_cast<uint16_t>(on ? (d_.sensorsOff & ~bit) : (d_.sensorsOff | bit));
 }
 
 }  // namespace loramesh

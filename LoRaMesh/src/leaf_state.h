@@ -10,8 +10,12 @@
 // их статусы, текущие T_зам и T_отпр (их меняют команды, Н-10), время
 // последней отправки, следующего замера и последней подводки часов, коды
 // датчиков и какие из них выключены командой, просьба «опросить сейчас»
-// (Н-09), счётчики для отчёта о состоянии (перезагрузки, отправлено,
-// с какого времени работает).
+// (Н-09), чем кончился прошлый сеанс (В-20), счётчики для отчёта о состоянии
+// (перезагрузки, отправлено, с какого времени работает).
+//
+// Замер в памяти: время 4 байта, отметки 1 байт, значения датчиков подряд в
+// настоящей ширине (1-4 байта, как в пакете); «нет значения» - одни единицы.
+// Поэтому сколько замеров влезает (capacity), зависит от датчиков.
 //
 // Идея из LoRaMesher (src/types/storage/rtc_state_store.cpp,
 // github.com/LoRaMesher/LoRaMesher, лицензия MIT): состояние в RTC-памяти
@@ -42,8 +46,9 @@ struct LeafMeasurement {
 
 class LeafState {
 public:
-    static constexpr uint16_t kVersion = 4;                     // менять при смене устройства памяти
-    static constexpr size_t kBufferSize = Config::leafBufferSize;  // N_буф
+    static constexpr uint16_t kVersion = 5;                     // менять при смене устройства памяти
+    static constexpr size_t kBufferSize = Config::leafBufferSize;  // N_буф, предел
+    static constexpr size_t kBufferBytes = Config::leafBufferBytes;
     static constexpr size_t kSensors = Config::leafSensors;
     static constexpr size_t kCommands = Config::commandMemory;     // N_ком
 
@@ -85,12 +90,16 @@ public:
     // вытеснен (В-03); счётчик потерянных при этом растёт.
     bool push(const LeafMeasurement& m);
     size_t count() const { return d_.count; }
-    bool full() const { return d_.count == kBufferSize; }
+    // Сколько замеров помещается с этими датчиками (не больше N_буф).
+    size_t capacity() const;
+    bool full() const { return d_.count >= capacity(); }
     // i-й замер, 0 - самый старый. i должно быть меньше count().
-    const LeafMeasurement& at(size_t i) const;
-    // То же для правки: сеанс листа переводит время замеров на точное,
-    // когда узнаёт его из подтверждения.
-    LeafMeasurement& at(size_t i) { return d_.buf[(d_.head + i) % kBufferSize]; }
+    // Значение хранится в ширине датчика (как уходит в пакет) и читается
+    // как число со знаком.
+    LeafMeasurement at(size_t i) const;
+    // Поправить время i-го замера: сеанс листа переводит время замеров на
+    // точное, когда узнаёт его из подтверждения.
+    void setTime(size_t i, uint32_t time, bool exact);
     // Стереть n самых старых замеров (отправлены и подтверждены).
     void dropOldest(size_t n);
     // Сколько замеров потеряно из-за переполнения буфера (до 2^32 - 1).
@@ -107,7 +116,7 @@ public:
 
     // --- Датчики, выключенные командой 3 ---
     // Бит i = 1 - i-й датчик выключен: его значение уходит как «нет значения».
-    uint8_t sensorsOff() const { return d_.sensorsOff; }
+    uint16_t sensorsOff() const { return d_.sensorsOff; }
     bool sensorOn(uint8_t i) const { return i < kSensors && ((d_.sensorsOff >> i) & 1u) == 0; }
     void setSensorOn(uint8_t i, bool on);
 
@@ -118,6 +127,10 @@ public:
     // ...и сразу его отправить.
     bool sendNow() const { return (d_.requests & kSendNow) != 0; }
     void setSendNow(bool v) { setRequest(kSendNow, v); }
+
+    // --- Прошлый сеанс не удался (В-20) ---
+    bool lastSendFailed() const { return (d_.requests & kSendFailed) != 0; }
+    void setLastSendFailed(bool v) { setRequest(kSendFailed, v); }
 
     // --- Для отчёта о состоянии (команда 5) ---
     // Перезагрузок с тех пор, как память во сне последний раз начиналась
@@ -152,6 +165,8 @@ public:
 private:
     static constexpr uint8_t kSampleNow = 0x01;
     static constexpr uint8_t kSendNow = 0x02;
+    static constexpr uint8_t kSendFailed = 0x04;
+    static constexpr size_t kRecordHead = 5;  // время 4 + отметки 1
     void setRequest(uint8_t bit, bool v) {
         d_.requests = static_cast<uint8_t>(v ? (d_.requests | bit) : (d_.requests & ~bit));
     }
@@ -176,21 +191,25 @@ private:
         uint8_t commandNext;   // куда писать следующий номер команды
         uint8_t commandCount;
         uint8_t sensorCount;
-        uint8_t sensorsOff;    // выключенные командой датчики (бит на датчик)
-        uint8_t requests;      // kSampleNow, kSendNow
+        uint8_t requests;      // kSampleNow, kSendNow, kSendFailed
+        uint16_t sensorsOff;   // выключенные командой датчики (бит на датчик)
         uint16_t sensorCode[kSensors];
         uint8_t sensorWidth[kSensors];
-        LeafMeasurement buf[kBufferSize];
+        uint8_t buf[kBufferBytes];  // замеры по кругу, по recordSize() байт
         uint16_t crc;  // CRC-16 всех байт до этого поля
     };
 
 public:
     // Сколько байт занимает состояние в памяти во сне.
     static constexpr size_t kStoredSize = sizeof(Data);
+    // Где в нём лежит контрольная сумма (для проверок).
+    static constexpr size_t kCrcOffset = offsetof(Data, crc);
 
 private:
     bool valid(const Config& cfg) const;
     static uint16_t crcOf(const Data& d);
+    size_t recordSize() const;
+    size_t recordAt(size_t i) const { return (d_.head + i) % capacity() * recordSize(); }
 
     Data d_ = {};
 };

@@ -334,6 +334,79 @@ void test_split_into_packets() {
     TEST_ASSERT_EQUAL(5, g.heard.samples);
 }
 
+// В-20: буфер почти полон - отправка раньше срока, но только если прошлый
+// сеанс удался. Без соседей лист пробует раз в T_отпр, а не при каждом замере;
+// это помнится и во сне.
+void test_full_buffer_waits_after_failure() {
+    Config c;
+    c.sendPeriodMs = 3600000;  // раз в час, замер раз в минуту
+    Bench b(c, true, false);
+    b.wake(10000, true);
+    b.measure(1);
+    TEST_ASSERT_TRUE(b.session() == SessionResult::Delivered);
+    TEST_ASSERT_FALSE(b.leaf->state().lastSendFailed());
+    // Прошлый сеанс удался: почти полный буфер уходит раньше срока.
+    const size_t cap = b.leaf->state().capacity();
+    b.leaf->state().setLastSendSec(b.leaf->nowSec());
+    int n = 0;
+    while (!b.leaf->sendDue() && n < 100) {
+        b.t.ms += 1000;
+        b.measure(1);
+        ++n;
+    }
+    TEST_ASSERT_EQUAL(cap - cap / 8, n);
+
+    b.medium.cut(1, 0);  // сосед пропал
+    TEST_ASSERT_TRUE(b.session() == SessionResult::NoAck);
+    TEST_ASSERT_TRUE(b.leaf->state().lastSendFailed());
+    b.t.ms += 60000;
+    b.measure(1);
+    TEST_ASSERT_FALSE(b.leaf->sendDue());  // раньше здесь было «да» при каждом замере
+    b.leaf->end();
+    Leaf again(b.leafCfg, b.leafClock, b.leafRadio, b.storage);
+    const uint32_t now = b.leaf->nowSec();
+    again.begin(now, true, ResetReason::DeepSleep);
+    TEST_ASSERT_FALSE(again.sendDue());
+    again.begin(again.nextSendSec(), true, ResetReason::DeepSleep);
+    TEST_ASSERT_TRUE(again.sendDue());  // обычный срок настал
+}
+
+// Лист с 16 датчиками (N_дат): замеры доходят все и целыми, пакетами.
+void test_sixteen_sensors() {
+    Bench b;
+    uint16_t codes[16];
+    uint8_t widths[16];
+    int32_t v[16];
+    for (int i = 0; i < 16; ++i) {
+        codes[i] = static_cast<uint16_t>(1 + i % 5);  // все по 2 байта (widthOf)
+        widths[i] = 2;
+        v[i] = 1000 + i;
+    }
+    b.leaf->begin(1000, false, ResetReason::PowerOn);
+    TEST_ASSERT_TRUE(b.leaf->setSensors(codes, widths, 16));
+    b.leaf->state().setSensorOn(15, false);  // выключатель и у последнего датчика
+    for (int k = 0; k < 10; ++k) {
+        if (k) b.t.ms += 60000;
+        b.leaf->addMeasurement(v);
+    }
+    TEST_ASSERT_TRUE(b.session() == SessionResult::Delivered);
+    TEST_ASSERT_EQUAL(10, b.heard.samples);
+    TEST_ASSERT_EQUAL(2, b.heard.dataPackets);  // по 7 замеров: (255 - 31) / 32
+    DataSummary s;
+    struct Got { int n = 0, none = 0, bad = 0; } g;
+    TEST_ASSERT_TRUE(decodeData(b.heard.last, b.heard.lastLen, widthOf, s,
+                                [](uint16_t, uint8_t, uint32_t raw, void* ctx) {
+                                    Got& q = *static_cast<Got*>(ctx);
+                                    const int sensor = q.n++ / 3;
+                                    if (raw == 0xFFFF) ++q.none;
+                                    else if (raw != static_cast<uint32_t>(1000 + sensor)) ++q.bad;
+                                }, &g));
+    TEST_ASSERT_EQUAL(16, s.sensors);
+    TEST_ASSERT_EQUAL(48, g.n);
+    TEST_ASSERT_EQUAL(3, g.none);
+    TEST_ASSERT_EQUAL(0, g.bad);
+}
+
 // Заряд: ниже U_крит - радио не включается (П-03); ниже U_низ - отметка
 // и периоды вдвое длиннее (П-02); просадка - как ниже U_крит (П-06).
 void test_battery() {
@@ -722,6 +795,8 @@ int main() {
     RUN_TEST(test_slow_send_waits_full_ack_time);
     RUN_TEST(test_channel_busy_gives_up);
     RUN_TEST(test_split_into_packets);
+    RUN_TEST(test_full_buffer_waits_after_failure);
+    RUN_TEST(test_sixteen_sensors);
     RUN_TEST(test_battery);
     RUN_TEST(test_next_send_time);
     RUN_TEST(test_survives_sleep);
