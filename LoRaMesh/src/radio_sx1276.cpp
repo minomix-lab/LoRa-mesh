@@ -113,6 +113,7 @@ uint16_t RadioSx1276::irqFlags() { return chip_.getIRQFlags(); }
 void RadioSx1276::listen() {
     asleep_ = false;
     gDio0Flag = false;
+    watch_.reset();
     int16_t st = chip_.startReceive();
     if (st != RADIOLIB_ERR_NONE) lastError_ = st;
 }
@@ -141,8 +142,20 @@ int RadioSx1276::send(const uint8_t* data, size_t len) {
     return st;
 }
 
+bool RadioSx1276::receivingNow() {
+    if (asleep_) return false;
+    if (irqFlags() & RADIOLIB_SX127X_CLEAR_IRQ_FLAG_RX_DONE) return true;  // ещё не прочитан
+    // Регистр RegModemStat: бит 0 - слышен сигнал LoRa, бит 1 - приёмник под
+    // него подстроился. Отметки живые: пропал сигнал - погасли.
+    const bool signal = (chip_.getModemStatus() & 0x03) != 0;
+    const uint32_t longest = airTimeMs(255);
+    return watch_.receiving(millis(), signal, false, longest, longest);
+}
+
 int RadioSx1276::channelBusy() {
     if (!started_) return RADIOLIB_ERR_CHIP_NOT_FOUND;
+    // Проверка канала обрывает приём - посреди пакета её не делаем (rx_watch.h).
+    if (receivingNow()) return radio_status::Busy;
     // scanChannel из RadioLib ждёт ответ на выводах DIO0 и DIO1, а DIO1 у
     // плат часто не подключён. Поэтому: запустить проверку канала и читать
     // флаги «проверка закончена» и «слышна LoRa» из регистра радио.
@@ -185,6 +198,7 @@ bool RadioSx1276::receive(uint8_t* buf, size_t& len, int16_t& rssi, float& snr) 
     // readData сам проверяет контрольную сумму и сбрасывает флаги;
     // радио при этом продолжает слушать эфир.
     int16_t st = chip_.readData(buf, n);
+    watch_.reset();
     if (st == RADIOLIB_ERR_CRC_MISMATCH) {
         crcErrors_++;
         return false;

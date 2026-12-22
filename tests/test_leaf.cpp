@@ -784,10 +784,42 @@ void test_radio_send_error_retried() {
     TEST_ASSERT_EQUAL(2, b.heard.samples);
 }
 
+// Проверка 8в (22.12): при T_зам 5 с время в пакете уходило на 5 с, а в
+// пакет входило по 2 замера. Период меньше 10 с поднимается до 10 с, и
+// накопленное уходит одним пакетом.
+void test_min_measure_period() {
+    Config c;
+    c.measurePeriodMs = 5000;
+    Bench b(c);
+    b.wake(1000, true);
+    for (int i = 0; i < 6; ++i) {
+        b.measure(1);
+        TEST_ASSERT_EQUAL(1000 + 10 * (i + 1), b.leaf->nextMeasureSec());
+        b.t.ms += 10000;
+    }
+    TEST_ASSERT_TRUE(b.session() == SessionResult::Delivered);
+    TEST_ASSERT_EQUAL(1, b.heard.dataPackets);
+    TEST_ASSERT_EQUAL(6, b.heard.samples);
+}
+
+// Чужой пакет, услышанный между попытками, не забран из радио - канал для
+// радио «занят» (platform.h). Лист его забирает и передаёт, а не ждёт зря.
+void test_unread_packet_does_not_block() {
+    Bench b;
+    b.wake(1000, true);
+    b.measure(1);
+    const uint8_t junk[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    b.leafRadio.deliver(junk, sizeof junk, -50);
+    TEST_ASSERT_TRUE(b.session() == SessionResult::Delivered);
+    TEST_ASSERT_EQUAL(0, b.leaf->stats().channelBusy);
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_no_value_encoding);
     RUN_TEST(test_ack_erases_and_sets_time);
+    RUN_TEST(test_min_measure_period);
+    RUN_TEST(test_unread_packet_does_not_block);
     RUN_TEST(test_no_gateway_keeps_measurements);
     RUN_TEST(test_backlog_goes_in_portions);
     RUN_TEST(test_no_answer_retries);

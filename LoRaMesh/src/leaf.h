@@ -273,6 +273,7 @@ private:
     void runCommand(const Command& c);
     void executeDefault(const Command& c, CommandReply& reply);
     void queueResult(uint16_t id, const CommandReply& reply);
+    bool channelBusy();
     void sendResult(uint32_t now);
     void resultRetryOrDrop(uint32_t now);
     void popResult();

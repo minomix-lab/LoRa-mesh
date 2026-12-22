@@ -17,6 +17,7 @@
 
 #include "config.h"
 #include "platform.h"
+#include "rx_watch.h"
 
 namespace loramesh {
 
@@ -47,6 +48,7 @@ public:
 
 private:
     void listen();  // снова слушать эфир
+    bool receivingNow();  // идёт приём (или пакет ещё не забрали): радио не трогать
     int16_t startChip();  // запуск чипа (разный в RadioLib 7 и 8)
     uint16_t irqFlags();  // флаги радио, прочитанные по SPI
 
@@ -57,6 +59,7 @@ private:
     SX1276 chip_;
     bool started_ = false;
     bool asleep_ = false;
+    RxWatch watch_;
     int8_t power_ = 0;
     int lastError_ = 0;
     uint32_t crcErrors_ = 0;
