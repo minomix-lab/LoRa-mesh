@@ -9,6 +9,9 @@
   под /api/...;
 - выгрузка всех замеров: GET /export.csv (файл для Excel) и GET /export.tsv
   (текст для буфера обмена, кнопка «Скопировать все замеры» на панели);
+- журнал дальности: по точкам прогулки, устройствам и путям - RSSI, SNR,
+  сколько пакетов дошло из скольких; блок «Дальность» на панели, команда
+  point в консоли, GET /range.csv и /range_packets.csv;
 - отсев повторов замеров: лист, не получив подтверждения, шлёт те же замеры
   в пакете с новым номером - такие замеры не сохраняются второй раз;
 - команды в консоли: cmd, list, cancel, help, quit;
@@ -23,7 +26,9 @@ LoRaMesh/src/packet.h и payloads.h (младший байт первым).
 import argparse
 import base64
 import binascii
+import bisect
 import json
+import math
 import random
 import socket
 import sys
@@ -48,6 +53,9 @@ MAX_DOWNLINK = 4         # команд в одном ответе /downlink: б
 MAX_ROWS = 300           # строк замеров в памяти для панели
 MAX_LOG = 200            # строк журнала для панели
 MAX_ARCHIVE = 100000     # замеров в памяти для выгрузки (/export.csv)
+MAX_RANGE = 100000       # пакетов в журнале дальности
+MAX_POINTS = 500         # точек прогулки
+MAX_SEQ_GAP = 200        # номера пакетов разошлись сильнее - устройство перезапустилось, а не потери
 SAME_SAMPLE_GAP = 2      # секунд: замер с теми же значениями ближе по времени - повтор
 
 # Канал, по которому пришёл запрос шлюза.
@@ -412,6 +420,9 @@ class MockServer:
         self.rows = deque(maxlen=MAX_ROWS)
         self.archive = deque(maxlen=MAX_ARCHIVE)  # все замеры для выгрузки
         self.sample_times = {}        # (устройство, значения) -> времена замеров
+        # Журнал дальности (ДЛ1): каждый новый пакет и точки, где стоял человек.
+        self.range_log = deque(maxlen=MAX_RANGE)
+        self.points = [(0.0, "до первой точки")]  # (с какого времени, название)
         self.log = deque(maxlen=MAX_LOG)
         self.commands = {}            # номер команды -> описание
         self.next_id = first_id if first_id is not None else random.randint(1, 60000)
@@ -499,6 +510,11 @@ class MockServer:
             self.say(f"устройство {h['device']}, пакет {h['seq']}: не разобран ({e})", now)
             return "bad"
         self.seen[key] = now
+        self.range_log.append({
+            "t": received, "device": h["device"], "leaf": h["role"] == ROLE_LEAF, "seq": h["seq"],
+            "gateway": gateway, "via": max(0, self.hops - h["hops"]),
+            "rssi": signal_number(rssi), "snr": signal_number(snr),
+        })
         return "accepted"
 
     def show_data(self, d, received, rssi, snr, now, channel=WIFI):
@@ -766,6 +782,114 @@ class MockServer:
                              f"{STATE_TEXT[cmd['state']]}, выдано шлюзу {cmd['tries']} раз{extra}")
             return "\n".join(lines)
 
+    # ---------- журнал дальности (ДЛ1)
+
+    def add_point(self, name, now):
+        """Человек встал на новую точку: дальше пакеты считаются в неё."""
+        name = " ".join(name.split()) if isinstance(name, str) else ""
+        if not 0 < len(name) <= 60:
+            raise ValueError("название точки - от 1 до 60 знаков")
+        with self.lock:
+            if len(self.points) > MAX_POINTS:
+                raise ValueError(f"точек уже {MAX_POINTS}")
+            self.points.append((now, name))
+            self.say(f"дальность: точка «{name}»", now)
+
+    def range_groups(self):
+        """Сводка: список словарей - точка, устройство, путь (шлюз и сколько
+        узлов передали пакет дальше), RSSI и SNR у шлюза, дошло и потеряно.
+
+        Потери считаются по номерам пакетов и только у листов: лист даёт номер
+        каждому своему пакету, а повтор попытки идёт с тем же номером. У узлов
+        номера тратятся и на подтверждения, до сервера они не идут. Когда
+        отправлен потерянный пакет, неизвестно - считаем, что между двумя
+        дошедшими они шли равномерно. Пакеты, потерянные после последнего
+        дошедшего, сервер не видит, пока не придёт следующий."""
+        with self.lock:
+            log, points = list(self.range_log), list(self.points)
+        starts = [t for t, _ in points]
+
+        def point_at(t):
+            return max(bisect.bisect_right(starts, t) - 1, 0)
+
+        paths, got, lost, last = {}, {}, {}, {}
+        for r in log:
+            place, dev = point_at(r["t"]), r["device"]
+            paths.setdefault((place, dev, str(r["gateway"]), r["via"]), []).append(r)
+            if not r["leaf"]:
+                continue
+            got[place, dev] = got.get((place, dev), 0) + 1
+            prev = last.get(dev)
+            gap = (r["seq"] - prev["seq"]) & 0xFFFF if prev else 1
+            if gap >= 0x8000 and 0x10000 - gap <= MAX_SEQ_GAP:
+                # Опоздавший пакет: раньше посчитан потерянным.
+                missing = prev["missing"].pop(r["seq"], None)
+                if missing is not None:
+                    lost[missing, dev] -= 1
+                continue
+            missing = prev["missing"] if prev else {}
+            if 1 < gap <= MAX_SEQ_GAP:
+                for k in range(1, gap):
+                    where = point_at(prev["t"] + (r["t"] - prev["t"]) * k / gap)
+                    lost[where, dev] = lost.get((where, dev), 0) + 1
+                    missing[(prev["seq"] + k) & 0xFFFF] = where
+            elif gap > MAX_SEQ_GAP:
+                missing = {}
+            while len(missing) > MAX_SEQ_GAP:
+                missing.pop(next(iter(missing)))
+            last[dev] = {"seq": r["seq"], "t": r["t"], "missing": missing}
+
+        def numbers(items, field):
+            v = [i[field] for i in items if i[field] is not None]
+            return (sum(v) / len(v), min(v), max(v)) if v else None
+
+        # Точка, где не дошло ничего, тоже должна быть в таблице.
+        for (place, dev), n in lost.items():
+            if n > 0 and not got.get((place, dev)):
+                paths[place, dev, "", -1] = []
+        out = []
+        for (place, dev, gateway, via), items in sorted(paths.items()):
+            ok, bad = got.get((place, dev), 0), lost.get((place, dev), 0)
+            out.append({
+                "point": points[place][1], "device": dev, "gateway": gateway,
+                "path": "не дошло ничего" if via < 0 else "напрямую" if via == 0 else f"через {via} уз.",
+                "packets": len(items), "rssi": numbers(items, "rssi"), "snr": numbers(items, "snr"),
+                "delivered": ok, "sent": ok + bad,
+                "percent": round(100 * ok / (ok + bad)) if ok + bad else None,
+                "first": min((i["t"] for i in items), default=None),
+                "last": max((i["t"] for i in items), default=None),
+            })
+        return out
+
+    def range_table(self):
+        header = ["Точка", "Устройство", "Шлюз", "Путь", "Пакетов этим путём", "RSSI средний", "RSSI худший",
+                  "RSSI лучший", "SNR средний", "SNR худший", "Дошло всего", "Отправлено", "Доставлено, %",
+                  "Первый пакет", "Последний пакет"]
+        rows = []
+        for g in self.range_groups():
+            rssi, snr = g["rssi"], g["snr"]
+            leaf = g["percent"] is not None
+            rows.append([
+                g["point"], str(g["device"]), g["gateway"], g["path"], str(g["packets"]),
+                number_cell(round(rssi[0], 1)) if rssi else "", number_cell(rssi[1]) if rssi else "",
+                number_cell(rssi[2]) if rssi else "",
+                number_cell(round(snr[0], 1)) if snr else "", number_cell(snr[1]) if snr else "",
+                str(g["delivered"]) if leaf else "", str(g["sent"]) if leaf else "",
+                str(g["percent"]) if leaf else "",
+                "" if g["first"] is None else iso_local(g["first"]),
+                "" if g["last"] is None else iso_local(g["last"]),
+            ])
+        return header, rows
+
+    def range_packets_table(self):
+        with self.lock:
+            log, points = list(self.range_log), list(self.points)
+        starts = [t for t, _ in points]
+        header = ["Время приёма", "Точка", "Устройство", "Пакет", "Шлюз", "Передали узлов", "RSSI", "SNR"]
+        return header, [[iso_local(r["t"]), points[max(bisect.bisect_right(starts, r["t"]) - 1, 0)][1],
+                         str(r["device"]), str(r["seq"]), str(r["gateway"]), str(r["via"]),
+                         number_cell(r["rssi"]), number_cell(r["snr"])] for r in log]
+
     # ---------- выгрузка замеров (/export.csv, /export.tsv)
 
     def export_table(self):
@@ -790,6 +914,12 @@ class MockServer:
                     CHANNEL_TEXT[it["channel"]], iso_local(it["received"])]
             rows.append(row)
         return header, rows
+
+
+def signal_number(v):
+    """RSSI или SNR из запроса шлюза; не число - None."""
+    ok = isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    return v if ok else None
 
 
 def iso_local(t):
@@ -947,6 +1077,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply_json(*process_downlink_get(self.core, self.path, now))
         if url.path == "/api/state":
             return self.reply_json(200, self.core.state(now))
+        if url.path == "/api/range":
+            return self.reply_json(200, {"rows": self.core.range_groups(), "point": self.core.points[-1][1]})
+        if url.path in ("/range.csv", "/range_packets.csv"):
+            summary = url.path == "/range.csv"
+            header, rows = self.core.range_table() if summary else self.core.range_packets_table()
+            name = ("dalnost" if summary else "dalnost_pakety") + time.strftime("_%Y-%m-%d_%H-%M-%S.csv")
+            return self.reply_bytes(table_csv(header, rows), "text/csv; charset=utf-8",
+                                    f'attachment; filename="{name}"')
         if url.path in ("/export.csv", "/export.tsv"):
             header, rows = self.core.export_table()
             if url.path == "/export.csv":
@@ -976,7 +1114,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         url = urlsplit(self.path)
         now = time.time()
-        routes = {"/uplink": False, "/downlink": False, "/api/command": True, "/api/cancel": True}
+        routes = {"/uplink": False, "/downlink": False, "/api/command": True, "/api/cancel": True,
+                  "/api/point": True}
         if url.path not in routes:
             return self.reply_json(404, {"error": "неизвестный адрес"})
         try:
@@ -988,6 +1127,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply_json(200, self.core.downlink(parse_reports_json(body), now))
             if not isinstance(body, dict):
                 raise ValueError("нужен объект JSON")
+            if url.path == "/api/point":
+                self.core.add_point(body.get("name"), now)
+                return self.reply_json(200, {"ok": True})
             if url.path == "/api/cancel":
                 if not isinstance(body.get("id"), int):
                     raise ValueError("нужен номер команды id")
@@ -1170,6 +1312,7 @@ HELP = """Команды (номер устройства - как DEVICE_ID в 
   cmd <устройство> reboot                  перезагрузиться
   cmd 5 text Привет, mesh!                 показать текст на матрице
   cmd 5 raw 81 FF0000                      тест кода и байтов без проверки значения матрицы
+  point <название>                         дальность: встали на новую точку
   list                                     очередь команд
   cancel <номер команды>                   отменить команду
   help                                     эта подсказка
@@ -1189,6 +1332,9 @@ def console_command(core, line, now):
             return HELP
         if w0 == "list":
             return core.list_text()
+        if w0 == "point" and len(words) >= 2:
+            core.add_point(line.split(None, 1)[1], now)
+            return ""
         if w0 == "cancel" and len(words) == 2:
             return "отменено" if core.cancel(int(words[1]), now) else "такой ждущей команды нет"
         if w0 == "cmd" and len(words) >= 3:

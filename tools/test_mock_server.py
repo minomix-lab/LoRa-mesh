@@ -269,6 +269,80 @@ class Export(unittest.TestCase):
         self.assertEqual("Устройство\tтемпература, °C\r\n7\t23,45\r\n", tsv)
 
 
+class Range(unittest.TestCase):
+    """Журнал дальности: доставка по номерам пакетов, точки, пути."""
+
+    @staticmethod
+    def send(core, t, seq, device=1, rssi=-60, snr=9.0, gateway=2, via=0):
+        pkt = bytearray(data_packet(device, seq, 0, 10, [(1, [seq])]))
+        pkt[6] = pkt[6] & 0xF0 | (4 - via)  # осталось прыжков
+        core.uplink({"gateway": gateway, "packets": [
+            {"received_at": None, "rssi": rssi, "snr": snr, "data": b64(bytes(pkt))}]}, t)
+
+    def test_delivery_by_points_and_paths(self):
+        core, _ = quiet_server()
+        core.add_point("  50   м ", T0)
+        for k in (0, 1, 2, 3):
+            self.send(core, T0 + 20 * k, 100 + k, rssi=-60 - k)
+        self.send(core, T0 + 61, 103)                     # повтор того же пакета не считается
+        core.add_point("100 м", T0 + 70)
+        self.send(core, T0 + 80, 104, rssi=-90, snr=-3.5)
+        self.send(core, T0 + 140, 107, rssi=-70, via=1)   # 105 и 106 потеряны, этот - через узел
+        a, b, c = core.range_groups()
+        self.assertEqual(("50 м", 1, "2", "напрямую", 4, 4, 4, 100),
+                         tuple(a[k] for k in ("point", "device", "gateway", "path", "packets",
+                                              "delivered", "sent", "percent")))
+        self.assertEqual((-61.5, -63, -60), a["rssi"])
+        self.assertEqual(("100 м", "напрямую", 1, 2, 4, 50),
+                         tuple(b[k] for k in ("point", "path", "packets", "delivered", "sent", "percent")))
+        self.assertEqual(("100 м", "через 1 уз.", 1, 50),
+                         tuple(c[k] for k in ("point", "path", "packets", "percent")))
+        header, rows = core.range_table()
+        self.assertTrue(all(len(r) == len(header) for r in rows))
+        self.assertEqual("-3,5", rows[1][8])
+        header, rows = core.range_packets_table()
+        self.assertEqual((6, len(header)), (len(rows), len(rows[0])))
+        self.assertEqual(["100 м", "1", "107", "2", "1", "-70", "9,0"], rows[5][1:])
+
+    def test_point_without_packets(self):
+        """На дальней точке не дошло ничего: потери не приписаны соседним точкам."""
+        core, _ = quiet_server()
+        self.send(core, T0, 65530)
+        core.add_point("далеко", T0 + 10)
+        core.add_point("вернулись", T0 + 190)
+        self.send(core, T0 + 200, 4)                      # номер перешёл через 65535, потеряно 9
+        rows = {g["point"]: g for g in core.range_groups()}
+        self.assertEqual(("не дошло ничего", 0, 9, 0),
+                         tuple(rows["далеко"][k] for k in ("path", "delivered", "sent", "percent")))
+        self.assertEqual(100, rows["вернулись"]["percent"])
+        self.assertEqual(100, rows["до первой точки"]["percent"])
+
+    def test_restart_late_and_nodes(self):
+        core, _ = quiet_server()
+        self.send(core, T0, 10)
+        self.send(core, T0 + 20, 12)
+        self.send(core, T0 + 21, 11)                      # опоздал, но дошёл
+        self.send(core, T0 + 40, 30000)                   # перезапуск - не потери
+        self.assertEqual((4, 4), tuple(core.range_groups()[0][k] for k in ("delivered", "sent")))
+        # У сетевого узла номера идут и на подтверждения: доли нет.
+        pkt = ms.encode_header(1, ms.TYPE_RESULT, ms.ROLE_NODE, 3, 7, 4) + bytes((1, 0, 0, 0))
+        core.uplink(uplink_body(pkt), T0 + 50)
+        node = [g for g in core.range_groups() if g["device"] == 3][0]
+        self.assertIsNone(node["percent"])
+
+    def test_bad_signal_and_name(self):
+        core, _ = quiet_server()
+        self.send(core, T0, 1, rssi="громко", snr=float("nan"), gateway="x")
+        g = core.range_groups()[0]
+        self.assertEqual((None, None), (g["rssi"], g["snr"]))
+        json.dumps(core.range_groups(), allow_nan=False)
+        for bad in ("", "  ", None, 5, "x" * 61):
+            with self.assertRaises(ValueError):
+                core.add_point(bad, T0)
+        self.assertEqual("", ms.console_command(core, "point 200 м, за домом", T0))
+        self.assertEqual("200 м, за домом", core.points[-1][1])
+
+
 class Commands(unittest.TestCase):
     def test_queue_and_bytes(self):
         core, _ = quiet_server(net=1, hops=4, retry=1800)

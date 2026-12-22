@@ -95,7 +95,7 @@
         </select>
       </label>
       <label id="value-box">Секунды
-        <input id="value" type="number" min="1" value="300">
+        <input id="value" type="number" min="10" max="86400" step="10" value="300">
       </label>
       <label id="code-box" hidden>Датчик
         <select id="code"></select>
@@ -118,6 +118,24 @@
       <thead><tr><th>Номер</th><th>Устройство</th><th>Команда</th><th>Состояние</th><th>Выдано шлюзу</th><th>Поставлена</th><th></th></tr></thead>
       <tbody id="commands"></tbody>
     </table>
+  </section>
+
+  <section>
+    <h2>Дальность <span id="point-now" class="hint"></span></h2>
+    <form id="point">
+      <label>Точка
+        <input id="point-name" type="text" maxlength="60" required placeholder="например, 100 м">
+      </label>
+      <button type="submit">Встали на точку</button>
+      <a class="button" href="/range.csv" download>Скачать таблицу</a>
+      <a class="button" href="/range_packets.csv" download>Скачать все пакеты</a>
+      <span id="point-msg" class="hint"></span>
+    </form>
+    <table>
+      <thead><tr><th>Точка</th><th>Устройство</th><th>Шлюз</th><th>Путь</th><th>Пакетов</th><th>RSSI, дБм</th><th>SNR, дБ</th><th>Дошло</th><th>Время</th></tr></thead>
+      <tbody id="range"></tbody>
+    </table>
+    <p class="hint">RSSI - сила сигнала у шлюза (ближе к нулю - сильнее), SNR - насколько сигнал выше шума; если пакет передал узел, это сигнал последнего узла. «Дошло» - сколько пакетов листа дошло из отправленных, считается по номерам пакетов; потери видны, когда придёт следующий пакет. Перезапуск сервера стирает таблицу - скачайте её после прогулки.</p>
   </section>
 
   <section>

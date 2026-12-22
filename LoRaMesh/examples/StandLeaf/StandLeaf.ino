@@ -33,7 +33,8 @@ using namespace loramesh;
 
 // ---- Настройки этой платы ----
 const uint16_t DEVICE_ID = 1;    // у каждой платы свой: 1, 2, 3...
-const int8_t TX_POWER_DBM = -9;  // -9 - самая слабая (для проверки на столе); в сети - 14
+// Дальность (SF и мощность) - одна настройка на всю сеть: kLongRange в
+// LoRaMesh/src/config.h. Поменяли - прошейте заново все платы.
 const bool REAL_SLEEP = false;   // см. выше
 // Аккумулятор подключён к плате? false - заряд «неизвестен» (П-04).
 // Без аккумулятора, от USB, плата меряет на этом выводе случайное
@@ -63,7 +64,7 @@ uint16_t readBatteryMv() {
 Config makeConfig() {
     Config c;
     c.deviceId = DEVICE_ID;
-    c.txPowerDbm = TX_POWER_DBM;
+    applyRange(c);
     c.measurePeriodMs = 5000;   // T_зам для показа (по умолчанию 60 с)
     c.sendPeriodMs = 30000;     // T_отпр для показа (по умолчанию 5 мин)
     if (HAVE_BATTERY) c.readBatteryMv = readBatteryMv;

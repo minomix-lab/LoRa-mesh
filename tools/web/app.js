@@ -196,6 +196,62 @@ async function copyAll() {
   }
 }
 
+// Журнал дальности (ДЛ1).
+function span(v) {
+  if (!v) return "";
+  const avg = v[0].toFixed(0);
+  return v[1] === v[2] ? avg : avg + " (" + v[1] + "…" + v[2] + ")";
+}
+
+async function refreshRange() {
+  let data;
+  try {
+    const r = await fetch("/api/range", { cache: "no-store" });
+    if (!r.ok) return;
+    data = await r.json();
+  } catch (e) {
+    return;  // о пропаже сервера говорит refresh()
+  }
+  $("point-now").textContent = "сейчас: " + data.point;
+  const body = $("range");
+  body.replaceChildren();
+  if (data.rows.length === 0) return emptyRow(body, 9, "пакетов пока нет");
+  for (const g of data.rows) {
+    const tr = document.createElement("tr");
+    cell(tr, g.point);
+    cell(tr, g.device);
+    cell(tr, g.gateway);
+    cell(tr, g.path);
+    cell(tr, g.packets);
+    cell(tr, span(g.rssi));
+    cell(tr, span(g.snr));
+    cell(tr, g.percent === null ? "" : g.delivered + " из " + g.sent + " (" + g.percent + " %)");
+    const time = (t) => new Date(t * 1000).toLocaleTimeString("ru-RU");
+    cell(tr, g.first === null ? "" : time(g.first) + " - " + time(g.last));
+    body.appendChild(tr);
+  }
+}
+
+$("point").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const msg = $("point-msg");
+  try {
+    const r = await fetch("/api/point", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: $("point-name").value }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error);
+    msg.textContent = "";
+    $("point-name").value = "";
+    refreshRange();
+  } catch (e) {
+    msg.textContent = "не получилось: " + e.message;
+  }
+});
+refreshRange();
+setInterval(refreshRange, 3000);
+
 $("copy-all").addEventListener("click", copyAll);
 $("kind").addEventListener("change", updateForm);
 $("command").addEventListener("submit", (ev) => {
