@@ -7,6 +7,9 @@
 Скетчи в проекте не меняются: настройка (номер платы, «стою далеко») правится
 в копии во временной папке. Пароль Wi-Fi шлюза берётся из secrets.h рядом со
 скетчем Gateway или из Documents/Arduino/Gateway; в проект он не попадает.
+
+Прошивки show-... - для показа: режим «стол» (kLongRange = false, SF7). Он
+включается в копии библиотеки, поэтому прошивки «дальности» остаются готовыми.
 """
 import hashlib
 import os
@@ -15,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -33,7 +37,14 @@ VARIANTS = {
     "node4-8266": ("Node", ESP8266, {"DEVICE_ID": "4", "SIMULATE_FAR": "false"}, "ESP8266, узел 4"),
     "leaf6-8266": ("Leaf", ESP8266, {"DEVICE_ID": "6", "REAL_SLEEP": "false"}, "ESP8266, лист 6, сон понарошку"),
     "leaf6-8266-sleep": ("Leaf", ESP8266, {"DEVICE_ID": "6", "REAL_SLEEP": "true"}, "ESP8266, лист 6, настоящий сон (провод D0-RST)"),
+    "selftest": ("T3S3_SelfTest", S3, {}, "LilyGo, самотест новой платы"),
+    "show-gateway": ("Gateway", S3, {"DEVICE_ID": "2", "LEAF_FAR": "false"}, "ПОКАЗ: LilyGo, шлюз 2"),
+    "show-matrix": ("MatrixNode", S3, {}, "ПОКАЗ: LilyGo с матрицей, узел 5"),
+    "show-leaf": ("StandLeaf", S3, {"DEVICE_ID": "1", "REAL_SLEEP": "false"}, "ПОКАЗ: LilyGo, лист 1 с датчиками"),
+    "show-node3": ("StandNode", S3, {"DEVICE_ID": "3", "SIMULATE_FAR": "false"}, "ПОКАЗ: LilyGo, узел 3"),
+    "show-node4": ("Node", ESP8266, {"DEVICE_ID": "4", "SIMULATE_FAR": "false"}, "ПОКАЗ: ESP8266, узел 4"),
 }
+LIB_LOCK = threading.Lock()
 
 
 def set_constants(text, values):
@@ -43,6 +54,29 @@ def set_constants(text, values):
         if n != 1:
             raise SystemExit(f"в скетче не нашлась настройка {name}")
     return text
+
+
+def library(name):
+    """Папка библиотеки для прошивки: сама или копия в режиме «стол»."""
+    src = ROOT / "LoRaMesh"
+    if not name.startswith("show-"):
+        return src
+    dst = WORK / "table-library/LoRaMesh"
+    with LIB_LOCK:  # прошивки собираются в несколько потоков
+        want = {"library.properties": (src / "library.properties").read_bytes()}
+        want.update({f"src/{p.name}": p.read_bytes() for p in (src / "src").iterdir()})
+        text, n = re.subn(r"(constexpr bool kLongRange = )true;", r"\g<1>false;", want["src/config.h"].decode("utf-8"))
+        if n != 1:
+            raise SystemExit("в config.h не нашлась настройка kLongRange = true")
+        want["src/config.h"] = text.encode("utf-8")
+        (dst / "src").mkdir(parents=True, exist_ok=True)
+        for old in (dst / "src").iterdir():
+            if f"src/{old.name}" not in want:
+                old.unlink()
+        for n, data in want.items():
+            if not (dst / n).exists() or (dst / n).read_bytes() != data:
+                (dst / n).write_bytes(data)
+    return dst
 
 
 def secrets_file():
@@ -74,7 +108,7 @@ def prepare(name):
     if sketch == "Gateway" and secrets_file():
         files["secrets.h"] = secrets_file().read_bytes()
     h = hashlib.sha256(board.encode())
-    for p in sorted((ROOT / "LoRaMesh/src").iterdir()):
+    for p in sorted((library(name) / "src").iterdir()):
         h.update(p.name.encode() + p.read_bytes())
     for n, data in sorted(files.items()):
         h.update(n.encode() + data)
@@ -98,7 +132,7 @@ def build(name, jobs=0):
         return True
     stamp.unlink(missing_ok=True)
     print(f"{name}: собираю ({note})...", flush=True)
-    r = subprocess.run(cli() + ["compile", "--jobs", str(jobs), "-b", board, "--library", str(ROOT / "LoRaMesh"),
+    r = subprocess.run(cli() + ["compile", "--jobs", str(jobs), "-b", board, "--library", str(library(name)),
                                 "--build-path", str(out), str(folder)],
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode:
