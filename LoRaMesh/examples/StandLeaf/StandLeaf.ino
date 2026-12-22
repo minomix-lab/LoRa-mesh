@@ -54,7 +54,7 @@ const bool SHOW_SCREEN = true;
 // 64 - влажность почвы (1 %). Больше 16 датчиков лист не хранит (leafSensors).
 const uint16_t SENSOR_CODES[] = {1, 2, 3, 64};
 const uint8_t SENSOR_WIDTHS[] = {2, 2, 2, 1};
-const uint8_t SENSOR_COUNT = 4;
+const uint8_t SENSOR_COUNT = SOIL_PIN >= 0 ? 4 : 3;  // без датчика почвы - только воздух
 
 // Заряд: на T3S3 аккумулятор подключён к выводу 1 через делитель пополам.
 uint16_t readBatteryMv() {
@@ -199,7 +199,8 @@ void drawScreen(const char* status) {
         if (lastPresent & 0x4) snprintf(p, sizeof(p), "%ldгПа", (long)((lastValues[2] + 5) / 10));
         if (lastPresent & 0x8) snprintf(s, sizeof(s), "%ld%%", (long)lastValues[3]);
         screen.line(2, "%s возд.%s", t, h);
-        screen.line(3, "%s почва %s", p, s);
+        if (SOIL_PIN >= 0) screen.line(3, "%s почва %s", p, s);
+        else screen.line(3, "%s", p);
     }
     screen.line(4, "в памяти %u, %s", (unsigned)leaf.leaf().state().count(),
                 lastSession < 0 ? "ещё не было" : resultShort(static_cast<SessionResult>(lastSession)));
