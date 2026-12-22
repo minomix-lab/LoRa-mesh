@@ -305,7 +305,7 @@ void setup() {
     }
     led.begin();
     if (SHOW_SCREEN) {
-        if (!screen.begin()) Serial.println("Экрана нет - работаю без него.");
+        if (!screen.begin()) Serial.printf("Экрана нет (%s) - работаю без него.\n", screen.problem());
     } else if (!afterSleep && screen.begin()) {
         screen.off();  // экран не нужен - погасить один раз при включении, он так и спит
     }

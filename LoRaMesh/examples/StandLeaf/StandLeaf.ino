@@ -314,7 +314,7 @@ void setup() {
     led.begin();
     if (SOIL_PIN >= 0) analogSetPinAttenuation(SOIL_PIN, ADC_11db);  // до ~3,1 В
     if (SHOW_SCREEN) {
-        if (!screen.begin()) Serial.println("Экрана нет - работаю без него.");
+        if (!screen.begin()) Serial.printf("Экрана нет (%s) - работаю без него.\n", screen.problem());
     } else if (esp_reset_reason() != ESP_RST_DEEPSLEEP && screen.begin()) {
         screen.off();  // экран не нужен - погасить один раз при включении, он так и спит
     }
