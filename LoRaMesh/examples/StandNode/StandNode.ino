@@ -1,10 +1,12 @@
 // StandNode - сетевой узел для выставочного стенда: то же, что пример
 // Node (передаёт дальше каждый новый пакет сети один раз), и ещё сам
-// меряет свет и, если подключён, влажность почвы второго горшка, и раз в
-// SEND_PERIOD_S секунд отправляет свои замеры на сервер. Так видно, что
+// меряет температуру, влажность и давление воздуха, свет и влажность почвы
+// (что подключено) и раз в SEND_PERIOD_S секунд отправляет замеры на сервер. Так видно, что
 // узел от сети - тоже устройство с датчиками, а не только ретранслятор.
 //
 // Подключение (любой датчик можно не подключать):
+//  - BME280 (или BMP280 - без влажности): VCC - 3V3, GND - GND, SDA - 18,
+//    SCL - 17 (те же провода, что у экрана); не нужен - AIR_SENSOR = false;
 //  - фоторезистор: 3V3 - фоторезистор - вывод LIGHT_PIN - резистор 10 кОм - GND
 //    (модуль с выводом AO: VCC - 3V3, GND - GND, AO - LIGHT_PIN; у многих
 //    модулей больше света - меньше напряжение, тогда LIGHT_INVERT = true);
@@ -13,11 +15,13 @@
 //    220-330 Ом - длинная ножка светодиода, короткая - GND;
 //  - кнопка «отправить сейчас»: вывод BUTTON_PIN - кнопка - GND
 //    (кнопка BOOT на плате делает то же).
-// Коды датчиков: 65 свет, %, и 64 влажность почвы, % (коды разработчика).
+// Коды датчиков: 1 температура, 2 влажность, 3 давление, 65 свет, %, и
+// 64 влажность почвы, % (64 и 65 - коды разработчика).
 //
 // Монитор порта - 115200. Экран и светодиод - как в примере Node.
 
 #include <LoRaMesh.h>
+#include <bme280.h>
 #include <status_screen.h>
 
 #if defined(ARDUINO_LILYGO_T3S3_SX1262) && !ARDUINO_USB_CDC_ON_BOOT
@@ -31,6 +35,7 @@ const uint16_t DEVICE_ID = 1;     // у каждой платы свой: 1, 2, 
 // Дальность (SF и мощность) - одна настройка на всю сеть: kLongRange в
 // LoRaMesh/src/config.h. Поменяли - прошейте заново все платы.
 // Датчики и кнопки стенда (-1 - не подключено).
+const bool AIR_SENSOR = true;     // BME280 или BMP280 на проводах экрана
 const int8_t LIGHT_PIN = 15;
 const bool LIGHT_INVERT = false;
 const int8_t SOIL_PIN = -1;
@@ -53,6 +58,9 @@ Config makeConfig() {
 
 LoRaMesh mesh(makeConfig());
 StatusScreen screen;
+Bme280 env;
+Bme280::Reading air;                    // последний замер воздуха
+bool haveAir = false;
 StatusLed led(kPinsT3S3.led);
 StatusLed extLed(EXT_LED_PIN);
 uint32_t lastOwnMs = 0;
@@ -154,7 +162,7 @@ int32_t soilPercent(uint32_t mv) {
     return static_cast<int32_t>((SOIL_DRY_MV - mv) * 100 / (SOIL_DRY_MV - SOIL_WET_MV));
 }
 
-// Свои замеры: свет и почва, по одному замеру, время - сетевое (если узел
+// Свои замеры: воздух, свет и почва, по одному замеру, время - сетевое (если узел
 // его знает, иначе 0 - сервер поставит время приёма).
 void sendOwnMeasurement(const char* why) {
     int32_t light = 0, soil = 0;
@@ -173,13 +181,28 @@ void sendOwnMeasurement(const char* why) {
         soil = soilPercent(mv);
         Serial.printf("почва: %lu мВ = %ld %%\n", (unsigned long)mv, (long)soil);
     }
+    haveAir = AIR_SENSOR && env.read(air);
+    if (haveAir) {
+        Serial.printf("воздух: %.2f °C, ", air.tempC100 / 100.0);
+        if (air.hasHumidity) Serial.printf("%.2f %%, ", air.humidity100 / 100.0);
+        Serial.printf("%.1f гПа\n", air.pressurePa / 100.0);
+    } else if (AIR_SENSOR) {
+        Serial.println("датчик воздуха не отвечает: отправляю «нет значения»");
+    }
     lastLight = haveLight ? light : -1;
     lastSoil = haveSoil ? soil : -1;
-    if (!haveLight && SOIL_PIN < 0) return;  // нечего слать
+    if (!AIR_SENSOR && !haveLight && SOIL_PIN < 0) return;  // нечего слать
 
     DataPacketWriter w;
     const uint32_t t = mesh.node().hasTime() ? mesh.node().unixTime() : 0;
     w.begin(mesh.newHeader(PacketType::Data), kBatteryMains, t, SEND_PERIOD_S, 1);
+    if (AIR_SENSOR) {
+        const int32_t temp = air.tempC100, hum = air.humidity100, press = (air.pressurePa + 5) / 10;
+        const bool haveHum = haveAir && air.hasHumidity;
+        w.addSensor(1, 2, &temp, &haveAir);
+        w.addSensor(2, 2, &hum, &haveHum);
+        w.addSensor(3, 2, &press, &haveAir);
+    }
     if (LIGHT_PIN >= 0) w.addSensor(65, 1, &light, &haveLight);
     if (SOIL_PIN >= 0) w.addSensor(64, 1, &soil, &haveSoil);
     if (mesh.send(w.data(), w.size()))
@@ -225,6 +248,13 @@ void drawScreen() {
         if (lastLight >= 0) snprintf(l, sizeof(l), "%ld%%", (long)lastLight);
         if (lastSoil >= 0) snprintf(p, sizeof(p), "%ld%%", (long)lastSoil);
         screen.line(1, "свет %s почва %s", l, p);  // вместо «работает»
+    }
+    if (haveAir) {
+        if (air.hasHumidity)
+            screen.line(1, "%.1f°C %lu%% %luгПа", air.tempC100 / 100.0, (unsigned long)(air.humidity100 / 100),
+                        (unsigned long)(air.pressurePa / 100));
+        else
+            screen.line(1, "%.1f°C %luгПа", air.tempC100 / 100.0, (unsigned long)(air.pressurePa / 100));
     }
     if (s.radioPackets > 0) screen.line(6, "RSSI %d SNR %.1f", lastRssi, lastSnr);
     screen.line(7, "эфир %lu.%lu%% бюджета", (unsigned long)(permille / 10),
@@ -286,6 +316,10 @@ void setup() {
         screen.show();
     } else {
         Serial.printf("Экрана нет (%s) - работаю без него.\n", screen.problem());
+    }
+    if (AIR_SENSOR) {
+        if (env.begin()) Serial.printf("датчик воздуха: %s, адрес 0x%02X\n", env.name(), env.address());
+        else Serial.println("датчик воздуха BME280/BMP280 не найден - проверьте провода");
     }
     if (!mesh.begin()) {
         Serial.printf("ОШИБКА: радио не отвечает, код %d\n", mesh.radioError());

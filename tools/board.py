@@ -21,7 +21,7 @@ CHECKS = {
     "leaf": "круг 1: 5-Е, 6-Е", "node4-8266": "круги 1 и 2: 5-Е, 6-Е, 3-Е", "gateway-far": "круг 1: 5-Е, 6-Е",
     "node1": "круг 2: 3-Е", "node3-far": "круг 2: 3-Е",
     "leaf6-8266": "круг 3: 8", "leaf6-8266-sleep": "круг 3: 8, сон", "gateway": "круг 3: 8",
-    "selftest": "П", "show-gateway": "М, П2", "show-matrix": "М, П2", "show-leaf": "П2", "show-node3": "П2",
+    "selftest": "П", "show-gateway": "М, П2", "show-matrix": "М, П2", "show-leaf": "П2", "show-leaf-demo": "П2", "show-node3": "П2",
     "show-node4": "П2",
 }
 
