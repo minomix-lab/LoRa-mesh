@@ -39,6 +39,7 @@ VARIANTS = {
     "leaf6-8266": ("Leaf", ESP8266, {"DEVICE_ID": "6", "REAL_SLEEP": "false"}, "ESP8266, лист 6, сон понарошку"),
     "leaf6-8266-sleep": ("Leaf", ESP8266, {"DEVICE_ID": "6", "REAL_SLEEP": "true"}, "ESP8266, лист 6, настоящий сон (провод D0-RST)"),
     "selftest": ("T3S3_SelfTest", S3, {}, "LilyGo, самотест новой платы"),
+    "find-sensor": ("SensorFinder", S3, {}, "LilyGo, искалка датчика BME280 или BMP280"),
     "show-gateway": ("Gateway", S3, {"DEVICE_ID": "2", "LEAF_FAR": "false"}, "ПОКАЗ: LilyGo, шлюз 2"),
     "show-matrix": ("MatrixNode", S3, {}, "ПОКАЗ: LilyGo с матрицей, узел 5"),
     "show-leaf": ("StandLeaf", S3, {"DEVICE_ID": "1", "REAL_SLEEP": "false", "SOIL_PIN": "-1"}, "ПОКАЗ: LilyGo, лист 1 с датчиком BME280"),
