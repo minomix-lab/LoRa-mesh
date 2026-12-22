@@ -199,6 +199,40 @@ void test_no_gateway_keeps_measurements() {
     }
 }
 
+// В-21: замеры копились без шлюза, путь появился - за сеанс уходит не
+// больше N_порц пакетов, остальное в следующих; ни один замер не пропал и
+// не ушёл дважды. Без keepWithoutGateway ограничения нет.
+void test_backlog_goes_in_portions() {
+    for (int keep = 0; keep < 2; ++keep) {
+        Config c;
+        c.keepWithoutGateway = keep != 0;
+        Bench b(c, false);
+        b.wake();
+        // 6 замеров с разрывами по 50 минут (шаг не влезает в пакет) - 6 пакетов.
+        for (int i = 0; i < 6; ++i) {
+            b.measure(1);
+            b.t.ms += 3000000;
+        }
+        if (!c.keepWithoutGateway) {
+            TEST_ASSERT_TRUE(b.session() == SessionResult::Delivered);
+            TEST_ASSERT_EQUAL(6, b.heard.dataPackets);
+            TEST_ASSERT_EQUAL(0, b.leaf->state().count());
+            continue;
+        }
+        TEST_ASSERT_TRUE(b.session() == SessionResult::KeptNoGateway);
+        TEST_ASSERT_EQUAL(6, b.leaf->state().count());
+        const int before = b.heard.dataPackets;
+        b.node->setRole(Role::Gateway);  // путь появился
+        for (int s = 1; s <= 3; ++s) {
+            TEST_ASSERT_TRUE(b.session() == SessionResult::Delivered);
+            TEST_ASSERT_EQUAL(before + s * Config().backlogPackets, b.heard.dataPackets);
+            TEST_ASSERT_EQUAL(6 - s * Config().backlogPackets, b.leaf->state().count());
+        }
+        TEST_ASSERT_EQUAL(6, b.leaf->stats().measurementsSent);
+        TEST_ASSERT_TRUE(b.leaf->startSession() == false);  // больше нечего
+    }
+}
+
 // Никто не отвечает: N_попыт передач с паузами, замеры остаются (В-02).
 void test_no_answer_retries() {
     Bench b;
@@ -682,6 +716,7 @@ int main() {
     RUN_TEST(test_no_value_encoding);
     RUN_TEST(test_ack_erases_and_sets_time);
     RUN_TEST(test_no_gateway_keeps_measurements);
+    RUN_TEST(test_backlog_goes_in_portions);
     RUN_TEST(test_no_answer_retries);
     RUN_TEST(test_lost_ack_retry_same_seq);
     RUN_TEST(test_slow_send_waits_full_ack_time);
