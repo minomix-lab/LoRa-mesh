@@ -59,8 +59,9 @@ enum class GatewayEvent : uint8_t {
     DownlinkBad,     // пакет с сервера испорчен - в эфир не отдан (Н-17)
     BeaconSent,      // разослан маяк времени
     TimeSet,         // узнали точное время
-    ServerLost,      // сервера нет дольше t_зад: листам - «пути нет», маяка нет (Р-08)
-    ServerBack,      // сервер снова отвечает
+    ServerLost,      // сервера нет дольше t_зад: стал сетевым узлом (Р-01)
+    ServerAnswers,   // сервер ответил; продержится t_зад - стану шлюзом (Р-03)
+    ServerBack,      // сервер на связи дольше t_зад: снова шлюз (Р-02)
 };
 
 class Gateway {
@@ -108,8 +109,8 @@ public:
     // Сейчас по точным часам; 0 - время неизвестно.
     uint32_t unixTime();
     bool hasTime() const { return timeSet_; }
-    // Сервер на связи (или пропал меньше t_зад назад).
-    bool serverAvailable() const { return !serverLost_; }
+    // Роль сейчас: true - шлюз, false - сервера нет, работает сетевым узлом.
+    bool isGateway() const { return !serverLost_; }
 
     void setListener(Listener fn, void* ctx = nullptr) { listener_ = fn; listenerCtx_ = ctx; }
     const Stats& stats() const { return stats_; }
@@ -146,7 +147,8 @@ private:
     RetryBackoff pollRetry_;   // паузы между неудачными опросами (В-23)
     bool silent_ = false;      // сервер молчит с silentSinceMs_
     uint32_t silentSinceMs_ = 0;
-    bool serverLost_ = false;  // молчит дольше t_зад
+    bool serverLost_ = false;  // молчал дольше t_зад: роль «сетевой узел»
+    uint32_t answersSinceMs_ = 0;  // с какого времени снова отвечает (при serverLost_)
     bool deferring_ = false;   // откладываем разговор с сервером
     uint32_t deferSinceMs_ = 0;
 

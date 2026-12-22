@@ -19,7 +19,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-WORK = Path(tempfile.gettempdir()) / "LoRaMesh-flash"
+# У рабочей копии (.claude/worktrees/имя) своя папка: её прошивки не путаются с основными.
+WORK = Path(tempfile.gettempdir()) / ("LoRaMesh-flash" + (f"-{ROOT.name}" if "worktrees" in ROOT.parts else ""))
 S3 = "esp32:esp32:lilygo_t3s3:CDCOnBoot=cdc,Revision=Radio_SX1262"
 ESP8266 = "esp8266:esp8266:nodemcuv2"
 

@@ -68,7 +68,6 @@ void Gateway::begin() {
     pollRetry_.success();
     silent_ = false;
     serverLost_ = false;
-    node_.setServerReachable(true);
 }
 
 void Gateway::setUnixTime(uint32_t unixSec) {
@@ -144,11 +143,11 @@ void Gateway::serverAnswer(int code) {
         serverSilent();
         return;
     }
+    if (!silent_) return;
     silent_ = false;
     if (!serverLost_) return;
-    serverLost_ = false;
-    node_.setServerReachable(true);
-    notify(GatewayEvent::ServerBack, code);
+    answersSinceMs_ = clock_.nowMs();
+    notify(GatewayEvent::ServerAnswers, static_cast<int32_t>(cfg_.roleSwitchDelayMs / 1000));
 }
 
 void Gateway::serverSilent() {
@@ -158,8 +157,8 @@ void Gateway::serverSilent() {
         silentSinceMs_ = now;
     }
     if (serverLost_ || now - silentSinceMs_ < cfg_.roleSwitchDelayMs) return;
-    serverLost_ = true;  // Р-08
-    node_.setServerReachable(false);
+    serverLost_ = true;  // Р-01: дальше работает как обычный сетевой узел
+    node_.setRole(Role::Node);
     notify(GatewayEvent::ServerLost, static_cast<int32_t>((now - silentSinceMs_) / 1000));
 }
 
@@ -230,8 +229,17 @@ void Gateway::loop() {
     const uint32_t now = clock_.nowMs();
     uplink_.expire(now);
 
-    if (silent_) serverSilent();  // не прошло ли t_зад
-    if (timeSet_ && !serverLost_ && (beaconDue_ || now - lastBeaconMs_ >= cfg_.beaconPeriodMs)) sendBeacon();
+    if (silent_) {
+        serverSilent();  // не прошло ли t_зад
+    } else if (serverLost_ && now - answersSinceMs_ >= cfg_.roleSwitchDelayMs) {
+        serverLost_ = false;  // Р-02: связь держится - снова шлюз
+        node_.setRole(Role::Gateway);
+        beaconDue_ = true;    // сеть сразу узнаёт, что путь к серверу есть
+        notify(GatewayEvent::ServerBack, static_cast<int32_t>((now - answersSinceMs_) / 1000));
+    }
+    // Пока сервер молчит, маяка нет (Р-08): он обещал бы путь, которого нет.
+    if (timeSet_ && !serverLost_ && !silent_ &&
+        (beaconDue_ || now - lastBeaconMs_ >= cfg_.beaconPeriodMs)) sendBeacon();
 
     if (!link_.connected()) {
         serverSilent();
