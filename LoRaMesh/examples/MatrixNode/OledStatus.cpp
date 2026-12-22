@@ -3,6 +3,7 @@
 
 #include <Adafruit_SSD1306.h>
 #include <LoRaMesh.h>
+#include <status_screen.h>
 #include <Wire.h>
 #include <U8g2_for_Adafruit_GFX.h>
 
@@ -30,6 +31,7 @@ String shortLine(const String& line) {
 }
 
 bool OledStatus::begin() {
+  loramesh::freeI2cBus(OLED_SDA, OLED_SCL);  // экран мог зависнуть после перезагрузки платы
   if (!Wire.begin(OLED_SDA, OLED_SCL)) return false;
   Wire.beginTransmission(OLED_ADDRESS);
   if (Wire.endTransmission() != 0) return false;

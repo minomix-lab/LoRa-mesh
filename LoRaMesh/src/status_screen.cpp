@@ -248,16 +248,60 @@ constexpr size_t kChunk = 64;
 constexpr size_t kChunk = 16;
 #endif
 
+constexpr uint8_t kBeginTries = 5;
+constexpr uint16_t kBeginPauseMs = 50;
+
+// Линии I2C только прижимают к нулю или отпускают: единицу даёт подтяжка.
+void lineRelease(int8_t pin) {
+    pinMode(pin, INPUT_PULLUP);
+    delayMicroseconds(10);
+}
+void linePull(int8_t pin) {
+    digitalWrite(pin, LOW);
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, LOW);
+    delayMicroseconds(10);
+}
+
 }  // namespace
+
+const char* freeI2cBus(int8_t sda, int8_t scl) {
+    lineRelease(sda);
+    lineRelease(scl);
+    for (uint8_t i = 0; i < 9; ++i) {  // дать экрану договорить прерванный байт
+        linePull(scl);
+        lineRelease(scl);
+    }
+    linePull(scl);  // «стоп»: данные отпускаются, когда такт уже отпущен
+    linePull(sda);
+    lineRelease(scl);
+    lineRelease(sda);
+    if (digitalRead(scl) == LOW) return "линия тактов SCL прижата к нулю";
+    if (digitalRead(sda) == LOW) return "линия данных SDA прижата к нулю";
+    return nullptr;
+}
 
 bool StatusScreen::begin(int8_t sda, int8_t scl, uint8_t address) {
     address_ = address;
     present_ = false;
-    if (sda < 0 || scl < 0) return false;  // экрана на плате нет
-    Wire.begin(sda, scl);
-    Wire.setClock(400000);  // быстрый режим I2C: весь экран за ~25 мс
-    Wire.beginTransmission(address_);
-    present_ = Wire.endTransmission() == 0;
+    if (sda < 0 || scl < 0) {
+        problem_ = "у этой платы выводы экрана не заданы";
+        return false;
+    }
+    for (uint8_t i = 0; i < kBeginTries && !present_; ++i) {
+        if (i > 0) {
+#if defined(ESP32)
+            Wire.end();  // вернуть выводы, чтобы снова освободить шину
+#endif
+            delay(kBeginPauseMs);
+        }
+        const char* stuck = freeI2cBus(sda, scl);
+        problem_ = stuck ? stuck : "линии свободны, но экран не отвечает";
+        Wire.begin(sda, scl);
+        Wire.setClock(400000);  // быстрый режим I2C: весь экран за ~25 мс
+        Wire.beginTransmission(address_);
+        present_ = Wire.endTransmission() == 0;
+    }
     if (!present_) return false;
     // Включение SSD1306 128x64 со встроенным повышающим преобразователем.
     // Без «погасить» в начале: после сна листа картинка не мигает.
@@ -281,6 +325,7 @@ bool StatusScreen::begin(int8_t sda, int8_t scl, uint8_t address) {
     Wire.write(0x00);  // дальше команды
     for (uint8_t c : kInit) Wire.write(c);
     present_ = Wire.endTransmission() == 0;
+    problem_ = present_ ? "" : "экран ответил, но не принял настройку";
     for (uint8_t i = 0; i < kRows; ++i) sentValid_[i] = false;  // перерисовать всё
     return present_;
 }

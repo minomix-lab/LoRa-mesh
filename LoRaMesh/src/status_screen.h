@@ -40,16 +40,26 @@ constexpr int8_t kOledSdaDefault = kOledSdaT3S3;
 constexpr int8_t kOledSclDefault = kOledSclT3S3;
 #endif
 
+// Освободить шину I2C перед Wire.begin(): девять тактов и «стоп». Если плату
+// перезагрузили посреди передачи, экран может держать линию данных: своего
+// вывода сброса у экрана T3S3 нет, перезагрузка платы его не трогает.
+// После вызова обе линии должны быть отпущены (на них 1). Возвращает
+// nullptr, если так и есть, иначе - какая линия прижата (для печати).
+const char* freeI2cBus(int8_t sda, int8_t scl);
+
 class StatusScreen {
 public:
     static constexpr uint8_t kRows = 8;   // строк текста
     static constexpr uint8_t kCols = 21;  // знаков в строке (6 точек на знак)
 
-    // Запустить шину I2C и экран. false - экран не ответил: тогда все
+    // Запустить шину I2C и экран: до 5 попыток, перед каждой освобождает
+    // шину. Если экран не ответил, на это уходит около 0,2 с. false - экран не ответил: тогда все
     // остальные вызовы ничего не делают, скетч работает дальше без экрана.
     bool begin(int8_t sda = kOledSdaDefault, int8_t scl = kOledSclDefault,
                uint8_t address = kOledAddress);
     bool present() const { return present_; }
+    // Почему begin() не нашёл экран - для печати в монитор порта.
+    const char* problem() const { return problem_; }
 
     // Стереть все строки (в памяти; на экран попадёт при show()).
     void clear();
@@ -75,6 +85,7 @@ private:
     uint32_t sent_[kRows] = {};      // отпечаток каждой полосы, уже отправленной на экран
     bool sentValid_[kRows] = {};
     bool present_ = false;
+    const char* problem_ = "begin() не вызывали";
     uint8_t address_ = kOledAddress;
 };
 

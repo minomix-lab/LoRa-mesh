@@ -16,6 +16,12 @@ namespace {
 volatile bool gDio1Flag = false;
 
 void IRAM_ATTR onDio1() { gDio1Flag = true; }
+
+// Порог проверки канала: выше - меньше ложных «занято», но хуже слышны
+// слабые сигналы. RadioLib берёт SF + 13; на проверке 8в (22.12) при SF10
+// этого мало - «занято» бывало и в тишине. Берём на 1 больше и не меньше 22.
+// Подобрано осторожно, без таблицы производителя: проверить на платах.
+uint8_t cadPeak(uint8_t sf) { return sf < 8 ? 22 : static_cast<uint8_t>(sf + 14); }
 }  // namespace
 
 RadioSx1262::RadioSx1262(const BoardPins& pins, const Config& cfg)
@@ -89,7 +95,12 @@ bool RadioSx1262::begin() {
 void RadioSx1262::listen() {
     asleep_ = false;
     gDio1Flag = false;
-    int16_t st = chip_.startReceive();
+    watch_.reset();
+    // Кроме обычных отметок просим «слышу начало пакета»: по ней channelBusy
+    // узнаёт, что идёт приём. Прерывание - по-прежнему только «пакет принят».
+    int16_t st = chip_.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF,
+                                    RADIOLIB_IRQ_RX_DEFAULT_FLAGS | (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED),
+                                    RADIOLIB_IRQ_RX_DEFAULT_MASK, 0);
     if (st != RADIOLIB_ERR_NONE) lastError_ = st;
 }
 
@@ -103,15 +114,34 @@ int RadioSx1262::send(const uint8_t* data, size_t len) {
     return st;
 }
 
+bool RadioSx1262::receivingNow() {
+    if (asleep_) return false;
+    if (gDio1Flag) return true;  // принят, но ещё не прочитан
+    const uint32_t irq = chip_.getIrqFlags();
+    return watch_.receiving(millis(), (irq & RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED) != 0,
+                            (irq & RADIOLIB_SX126X_IRQ_HEADER_VALID) != 0,
+                            preambleHeaderMs(cfg_.spreadingFactor, cfg_.bandwidthKHz, cfg_.preambleLength),
+                            airTimeMs(255));
+}
+
 int RadioSx1262::channelBusy() {
     if (!started_) return RADIOLIB_ERR_CHIP_NOT_FOUND;
+    // Проверка канала обрывает приём - посреди пакета её не делаем (rx_watch.h).
+    if (receivingNow()) return radio_status::Busy;
     // «Занят» - только если проверка канала услышала LoRa два раза подряд.
     // На проверке 8в (22.12, SF10) SX1262 у шлюза и листа десятки раз подряд
     // слышала «занято», когда никто не передавал, а SX1276 рядом - ни разу:
     // одиночные ложные срабатывания. Настоящий пакет при SF10 длится сотни
     // мс и попадает в обе проверки (каждая - 4 символа, около 33 мс).
-    int16_t st = chip_.scanChannel();
-    if (st == RADIOLIB_LORA_DETECTED) st = chip_.scanChannel();
+    ChannelScanConfig_t scan = {};
+    scan.cad.symNum = RADIOLIB_SX126X_CAD_ON_4_SYMB;
+    scan.cad.detPeak = cadPeak(cfg_.spreadingFactor);
+    scan.cad.detMin = RADIOLIB_SX126X_CAD_PARAM_DET_MIN;
+    scan.cad.exitMode = RADIOLIB_SX126X_CAD_GOTO_STDBY;
+    scan.cad.irqFlags = RADIOLIB_IRQ_CAD_DEFAULT_FLAGS;
+    scan.cad.irqMask = RADIOLIB_IRQ_CAD_DEFAULT_MASK;
+    int16_t st = chip_.scanChannel(scan);
+    if (st == RADIOLIB_LORA_DETECTED) st = chip_.scanChannel(scan);
     listen();
     if (st == RADIOLIB_LORA_DETECTED) return radio_status::Busy;
     if (st == RADIOLIB_CHANNEL_FREE) return radio_status::Free;
@@ -127,6 +157,7 @@ bool RadioSx1262::receive(uint8_t* buf, size_t& len, int16_t& rssi, float& snr) 
     size_t n = chip_.getPacketLength();
     if (n > len) n = len;  // больше 255 не бывает, буфер обычно 255
     int16_t st = chip_.readData(buf, n);
+    watch_.reset();
     if (st == RADIOLIB_ERR_CRC_MISMATCH) {
         crcErrors_++;
         return false;

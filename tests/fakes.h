@@ -146,6 +146,7 @@ public:
             --forceBusy;
             return radio_status::Busy;
         }
+        if (count_ > 0) return radio_status::Busy;  // принятый пакет ещё не забран (platform.h)
         return m_.busyFor(id_) ? radio_status::Busy : radio_status::Free;
     }
     bool receive(uint8_t* buf, size_t& len, int16_t& rssi, float& snr) override {

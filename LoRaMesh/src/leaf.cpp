@@ -13,7 +13,12 @@ constexpr uint16_t kFullMv = 4200;
 
 // Сколько секунд замер может отстоять от ровной сетки «первый + шаг × номер»,
 // чтобы ещё войти в тот же пакет (часы во сне идут не идеально ровно).
-constexpr uint32_t kGridToleranceSec = 5;
+// Меньше половины шага (10 с), иначе замер ложится не на своё место.
+constexpr uint32_t kGridToleranceSec = 4;
+
+// Чаще мерить нельзя: шаг в пакете - целые десятки секунд. На проверке 8в
+// (22.12) при замере раз в 5 с время в панели уходило на 5 с.
+constexpr uint32_t kMinMeasurePeriodMs = 10000;
 
 uint16_t roundStep(uint32_t sec) {
     uint32_t s = (sec + 5) / 10 * 10;  // шаг в пакете - по 10 с
@@ -100,7 +105,8 @@ uint8_t Leaf::batteryLevel() const {
 }
 
 uint32_t Leaf::measurePeriodMs() const {
-    const uint32_t t = state_.measurePeriodMs();
+    uint32_t t = state_.measurePeriodMs();
+    if (t < kMinMeasurePeriodMs) t = kMinMeasurePeriodMs;
     return battery_ == BatteryState::Low ? t * 2 : t;
 }
 
@@ -593,10 +599,25 @@ void Leaf::resultRetryOrDrop(uint32_t now) {
     phase_ = Phase::Build;
 }
 
+// Проверка канала перед передачей (В-05). Сначала забрать из радио чужие
+// пакеты, услышанные за паузу: пока пакет не забран, канал «занят».
+bool Leaf::channelBusy() {
+    if (!cfg_.leafCad) return false;
+    uint8_t buf[kMaxPacket];
+    for (int k = 0; k < 8; ++k) {
+        size_t len = sizeof(buf);
+        int16_t rssi = 0;
+        float snr = 0;
+        if (!radio_.receive(buf, len, rssi, snr)) break;
+        ++stats_.foreignPackets;
+    }
+    return radio_.channelBusy() == radio_status::Busy;
+}
+
 // Отправить самый первый результат: по всей сети, с отметкой «нужно
 // подтверждение»; дальше - ждать подтверждение, как после замеров.
 void Leaf::sendResult(uint32_t now) {
-    if (cfg_.leafCad && radio_.channelBusy() == radio_status::Busy) {
+    if (channelBusy()) {
         ++stats_.channelBusy;
         notify(LeafEvent::ChannelBusy, static_cast<uint32_t>(resultCadTries_) + 1);
         if (++resultCadTries_ >= cfg_.cadAttempts) {
@@ -742,7 +763,7 @@ SessionResult Leaf::loop() {
             return SessionResult::Running;
 
         case Phase::Cad:
-            if (cfg_.leafCad && radio_.channelBusy() == radio_status::Busy) {  // В-05
+            if (channelBusy()) {  // В-05
                 ++stats_.channelBusy;
                 notify(LeafEvent::ChannelBusy, static_cast<uint32_t>(cadTries_) + 1);
                 if (++cadTries_ >= cfg_.cadAttempts) return finish(SessionResult::ChannelBusy);

@@ -11,7 +11,7 @@
 // Коды датчиков: 1 температура, 2 влажность, 3 давление (стандартные) и
 // 64 влажность почвы, % (код разработчика: заглушка сервера его знает).
 //
-// Для показа замер раз в 5 с, отправка раз в 30 с: подышал на датчик или
+// Для показа замер раз в 10 с, отправка раз в 30 с: подышал на датчик или
 // полил цветок - через полминуты видно в панели сервера.
 //
 // Калибровка датчика почвы: монитор порта печатает напряжение датчика при
@@ -65,7 +65,7 @@ Config makeConfig() {
     Config c;
     c.deviceId = DEVICE_ID;
     applyRange(c);
-    c.measurePeriodMs = 5000;   // T_зам для показа (по умолчанию 60 с)
+    c.measurePeriodMs = 10000;  // T_зам для показа (по умолчанию 60 с)
     c.sendPeriodMs = 30000;     // T_отпр для показа (по умолчанию 5 мин)
     if (HAVE_BATTERY) c.readBatteryMv = readBatteryMv;
     return c;
@@ -314,7 +314,7 @@ void setup() {
     led.begin();
     if (SOIL_PIN >= 0) analogSetPinAttenuation(SOIL_PIN, ADC_11db);  // до ~3,1 В
     if (SHOW_SCREEN) {
-        if (!screen.begin()) Serial.println("Экрана нет - работаю без него.");
+        if (!screen.begin()) Serial.printf("Экрана нет (%s) - работаю без него.\n", screen.problem());
     } else if (esp_reset_reason() != ESP_RST_DEEPSLEEP && screen.begin()) {
         screen.off();  // экран не нужен - погасить один раз при включении, он так и спит
     }

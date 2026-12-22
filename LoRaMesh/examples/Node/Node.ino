@@ -235,7 +235,7 @@ void setup() {
         screen.line(1, "запускаю радио...");
         screen.show();
     } else {
-        Serial.println("Экрана нет - работаю без него.");
+        Serial.printf("Экрана нет (%s) - работаю без него.\n", screen.problem());
     }
     if (!mesh.begin()) {
         Serial.printf("ОШИБКА: радио не отвечает, код %d\n", mesh.radioError());
