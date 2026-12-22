@@ -394,19 +394,19 @@ void test_no_server_no_path() {
         b.run(Config().pollPeriodMs + 10000);
         broken(false);
         b.run(Config().retryMaxMs);
-        TEST_ASSERT_TRUE(b.gw->serverAvailable());  // сбой короче t_зад
+        TEST_ASSERT_TRUE(b.gw->isGateway());  // сбой короче t_зад
 
         broken(true);
         b.run(Config().pollPeriodMs + Config().roleSwitchDelayMs + 100);
-        TEST_ASSERT_FALSE(b.gw->serverAvailable());
+        TEST_ASSERT_FALSE(b.gw->isGateway());
         TEST_ASSERT_FALSE(b.gwNode->hasGatewayPath());
         b.gw->setUnixTime(1798000000);  // время есть (NTP), но маяка нет
         b.run(3000);
         TEST_ASSERT_EQUAL(0, b.gw->stats().beacons);
 
         broken(false);
-        b.run(Config().retryMaxMs);
-        TEST_ASSERT_TRUE(b.gw->serverAvailable());
+        b.run(Config().retryMaxMs + Config().roleSwitchDelayMs);
+        TEST_ASSERT_TRUE(b.gw->isGateway());
         TEST_ASSERT_TRUE(b.gwNode->hasGatewayPath());
         TEST_ASSERT_EQUAL(1, b.gw->stats().beacons);
     }
@@ -414,6 +414,70 @@ void test_no_server_no_path() {
 
 // В-23: сервер молчит - опросы через 1, 2, 4... 60 с, а не каждые T_опр;
 // ответил - снова обычный период.
+// Р-01...Р-03: шлюз без сервера - сетевой узел, с сервером - снова шлюз.
+void test_role_switch() {
+    const uint32_t hold = Config().roleSwitchDelayMs;
+    Bench b;
+    b.gw->setUnixTime(1798000000);
+    b.run(3000);
+    const auto role = [&]() { return b.gwNode->newHeader(PacketType::Data).role; };
+    TEST_ASSERT_TRUE(role() == Role::Gateway);
+    const uint32_t beacons = b.gw->stats().beacons;
+
+    b.server.online = false;
+    b.run(hold - 1000);
+    TEST_ASSERT_TRUE(role() == Role::Gateway);
+    b.run(2000);
+    TEST_ASSERT_TRUE(role() == Role::Node);  // Р-01
+    TEST_ASSERT_FALSE(b.gwNode->hasGatewayPath());
+
+    // Работает как узел: чужой пакет передаёт дальше.
+    const uint32_t forwarded = b.gwNode->forwardStats().forwarded;
+    b.sensorSends();
+    b.run(3000);
+    TEST_ASSERT_EQUAL(forwarded + 1, b.gwNode->forwardStats().forwarded);
+
+    // Р-03: связь появляется на время короче t_зад - роль не меняется.
+    for (int i = 0; i < 5; ++i) {
+        b.server.online = true;
+        b.run(hold - 2000);
+        TEST_ASSERT_TRUE(role() == Role::Node);
+        b.server.online = false;
+        b.run(2000);
+        TEST_ASSERT_TRUE(role() == Role::Node);
+    }
+    TEST_ASSERT_EQUAL(beacons, b.gw->stats().beacons);
+
+    // Маяк другого шлюза: путь есть, хотя сам шлюзом быть перестал.
+    Beacon bc;
+    bc.net = Config().netId;
+    bc.hops = 1;
+    bc.unixTime = b.gw->unixTime();
+    uint8_t buf[kBeaconSize];
+    TEST_ASSERT_TRUE(encodeBeacon(bc, buf, sizeof(buf)) != 0);
+    b.node0->send(buf, sizeof(buf));
+    b.run(3000);
+    TEST_ASSERT_TRUE(b.gwNode->hasGatewayPath());
+
+    b.server.online = true;
+    b.run(hold - 1000);
+    TEST_ASSERT_TRUE(role() == Role::Node);
+    b.run(5000);
+    TEST_ASSERT_TRUE(role() == Role::Gateway);  // Р-02
+    TEST_ASSERT_EQUAL(beacons + 1, b.gw->stats().beacons);
+    TEST_ASSERT_EQUAL(0, b.uplink->size());     // пакет, принятый в роли узла, дошёл
+    TEST_ASSERT_TRUE(b.server.posts > 0);
+
+    // Дрожание у шлюза - тоже без смены роли.
+    for (int i = 0; i < 5; ++i) {
+        b.server.online = false;
+        b.run(hold - 2000);
+        b.server.online = true;
+        b.run(Config().pollPeriodMs + 2000);
+        TEST_ASSERT_TRUE(role() == Role::Gateway);
+    }
+}
+
 void test_poll_backoff() {
     Bench b;
     b.server.downlinkCode = -1;
@@ -479,6 +543,7 @@ int main() {
     RUN_TEST(test_http_date);
     RUN_TEST(test_restart_notice);
     RUN_TEST(test_no_server_no_path);
+    RUN_TEST(test_role_switch);
     RUN_TEST(test_poll_backoff);
     RUN_TEST(test_early_packet_gets_time);
     RUN_TEST(test_unix_time_after_millis_wrap);

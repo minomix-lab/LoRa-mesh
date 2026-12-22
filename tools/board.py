@@ -7,7 +7,6 @@
 """
 import codecs
 import re
-import subprocess
 import sys
 import time
 from datetime import datetime
@@ -25,22 +24,11 @@ CHECKS = {
     "selftest": "П", "show-gateway": "М, П2", "show-matrix": "М, П2", "show-leaf": "П2", "show-node3": "П2",
     "show-node4": "П2",
 }
-E1 = flash.ROOT / ".claude/worktrees/e1/tools/flash.py"  # смена роли, пока не в main
-ROLE = "gateway-7a"
 
 
 def firmwares(fqbn):
     """[(имя, пояснение)] для этой платы; плата не опознана (None) - все."""
-    items = [(n, f"{v[3]} [{CHECKS[n]}]") for n, v in flash.VARIANTS.items() if fqbn in (None, v[1])]
-    if E1.exists() and fqbn in (None, flash.S3):
-        items.append((ROLE, "LilyGo, шлюз 2 со сменой роли [7а]"))
-    return items
-
-
-def upload(name, port):
-    if name == ROLE:
-        return subprocess.run([sys.executable, "-B", str(E1), "gateway", port]).returncode == 0
-    return flash.main([name, port]) == 0
+    return [(n, f"{v[3]} [{CHECKS[n]}]") for n, v in flash.VARIANTS.items() if fqbn in (None, v[1])]
 
 
 class Stamper:
@@ -142,7 +130,7 @@ def main(argv):
             monitor(port, label, serial)
         elif a.isdecimal() and 1 <= int(a) <= len(items):
             name = items[int(a) - 1][0]
-            if upload(name, port):
+            if flash.main([name, port]) == 0:
                 label = name
                 monitor(port, label, serial)
         else:

@@ -185,10 +185,13 @@ void onGateway(GatewayEvent e, int32_t d, void*) {
             Serial.printf("разослал маяк времени %ld\n", (long)d);
             break;
         case GatewayEvent::ServerLost:
-            Serial.printf("Сервера нет уже %ld с: листам отвечаю «пути нет», маяк не шлю.\n", (long)d);
+            Serial.printf("Сервера нет уже %ld с: СТАЛ СЕТЕВЫМ УЗЛОМ - передаю пакеты дальше, маяк не шлю.\n", (long)d);
+            break;
+        case GatewayEvent::ServerAnswers:
+            Serial.printf("Сервер снова отвечает. Продержится %ld с - стану шлюзом.\n", (long)d);
             break;
         case GatewayEvent::ServerBack:
-            Serial.println("Сервер снова на связи.");
+            Serial.printf("Сервер на связи уже %ld с: СНОВА СТАЛ ШЛЮЗОМ.\n", (long)d);
             break;
         case GatewayEvent::TimeSet:
             Serial.printf("узнал точное время: %ld (UNIX)\n", (long)d);
@@ -211,12 +214,15 @@ void sendTestPacket() {
         Serial.println("ОШИБКА: свой пакет не поставлен");
 }
 
+// Есть и дорога до сервера (Wi-Fi или USB), и ответы от него.
+bool serverOk() { return lastConnected && gateway.serverAnswers(); }
+
 void printStats() {
     const Gateway::Stats& g = gateway.stats();
     Serial.printf(
-        "-- шлюз (%s, %s): в очереди %u, отправлено пачек %lu, неудач %lu, опросов %lu, "
+        "-- %s (%s, %s): в очереди %u, отправлено пачек %lu, неудач %lu, опросов %lu, "
         "команд в эфир %lu, маяков %lu; принято радио %lu, передано дальше %lu\n",
-        serverLink.name(), lastConnected ? "сервер на связи" : "нет связи",
+        gateway.isGateway() ? "шлюз" : "сетевой узел", serverLink.name(), serverOk() ? "сервер на связи" : "сервера нет",
         (unsigned)uplink.size(), (unsigned long)g.uplinkOk, (unsigned long)g.uplinkFail,
         (unsigned long)g.polls, (unsigned long)g.downlinkAir, (unsigned long)g.beacons,
         (unsigned long)mesh.stats().radioPackets, (unsigned long)mesh.forwardStats().forwarded);
@@ -228,8 +234,8 @@ void drawScreen() {
     const Gateway::Stats& g = gateway.stats();
     const uint32_t up = millis() / 1000;
     screen.clear();
-    screen.line(0, "Шлюз %u  %s", DEVICE_ID, lastChannel);
-    screen.line(1, "сервер: %s", lastConnected ? "на связи" : "нет связи");
+    screen.line(0, "%s %u  %s", gateway.isGateway() ? "ШЛЮЗ" : "УЗЕЛ", DEVICE_ID, lastChannel);
+    screen.line(1, "сервер: %s", serverOk() ? "на связи" : "нет связи");
     screen.line(2, "очередь %u ушло %lu", (unsigned)uplink.size(), (unsigned long)g.uplinkOk);
     screen.line(3, "неудач %lu команд %lu", (unsigned long)g.uplinkFail,
                 (unsigned long)g.downlinkAir);

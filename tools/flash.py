@@ -1,7 +1,7 @@
 """Готовые прошивки для проверок: собрать заранее и загрузить одной командой.
 
   flash.cmd                    - список прошивок и подключённых портов
-  flash.cmd build              - собрать все (в три потока), ничего не загружая
+  flash.cmd build              - собрать все (в четыре потока), ничего не загружая
   flash.cmd node4-8266 COM7    - загрузить; если прошивка устарела - сначала собрать
 
 Скетчи в проекте не меняются: настройка (номер платы, «стою далеко») правится
@@ -23,7 +23,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-WORK = Path(tempfile.gettempdir()) / "LoRaMesh-flash"
+# У рабочей копии (.claude/worktrees/имя) своя папка: её прошивки не путаются с основными.
+WORK = Path(tempfile.gettempdir()) / ("LoRaMesh-flash" + (f"-{ROOT.name}" if "worktrees" in ROOT.parts else ""))
 S3 = "esp32:esp32:lilygo_t3s3:CDCOnBoot=cdc,Revision=Radio_SX1262"
 ESP8266 = "esp8266:esp8266:nodemcuv2"
 
@@ -148,8 +149,8 @@ def main(argv):
         names = argv[1:] or list(VARIANTS)
         if any(n not in VARIANTS for n in names):
             raise SystemExit("нет такой прошивки, список - flash.cmd без слов")
-        with ThreadPoolExecutor(3) as pool:  # больше трёх сборок мешают друг другу
-            ok = all(list(pool.map(lambda n: build(n, 4), names)))
+        with ThreadPoolExecutor(4) as pool:  # 4 сборки по 3 ядра: из 16 остаётся запас
+            ok = all(list(pool.map(lambda n: build(n, 3), names)))
         print("ВСЕ ПРОШИВКИ ГОТОВЫ" if ok else "ЕСТЬ ОШИБКИ - отправьте этот текст Claude")
         return 0 if ok else 1
     if len(argv) == 2 and argv[0] in VARIANTS and re.fullmatch(r"COM\d+", argv[1], re.I):
