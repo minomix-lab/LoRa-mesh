@@ -51,6 +51,11 @@ VARIANTS = {
     "show-gateway7": ("Gateway", S3, {"DEVICE_ID": "7", "LEAF_FAR": "false"}, "ЗАПАС: LilyGo, второй шлюз, номер 7"),
     "show-leaf-sleep": ("StandLeaf", S3, {"DEVICE_ID": "1", "REAL_SLEEP": "true", "SOIL_PIN": "-1", "SHOW_SCREEN": "false"}, "ЗАПАС: LilyGo, лист 1, настоящий сон, экран погашен"),
     "show-leaf6": ("Leaf", ESP8266, {"DEVICE_ID": "6", "REAL_SLEEP": "false", "TABLE_SEND_S": "30"}, "ЗАПАС: ESP8266, новый лист 6, замеры условные"),
+    # Усложнённый показ: шлюзом становится любая плата, у которой есть Wi-Fi и сервер.
+    "show-multi2": ("MultiGateway", S3, {"DEVICE_ID": "2"}, "СЛОЖНЫЙ ПОКАЗ: LilyGo, плата 2, узел или шлюз"),
+    "show-multi3": ("MultiGateway", S3, {"DEVICE_ID": "3"}, "СЛОЖНЫЙ ПОКАЗ: LilyGo, плата 3, узел или шлюз"),
+    "show-multi4": ("MultiGateway", ESP8266, {"DEVICE_ID": "4"}, "СЛОЖНЫЙ ПОКАЗ: ESP8266, плата 4, узел или шлюз"),
+    "show-gateway-any": ("MultiGateway", S3, {"DEVICE_ID": "2", "EMULATE": "false", "LEAF_FAR": "true"}, "ПОКАЗ: LilyGo, шлюз 2 для любой сети Wi-Fi, лист слышит только через узлы"),
 }
 LIB_LOCK = threading.Lock()
 
@@ -115,6 +120,10 @@ def prepare(name):
     files[main] = set_constants(files[main].decode("utf-8"), values).encode("utf-8")
     if sketch == "Gateway" and secrets_file():
         files["secrets.h"] = secrets_file().read_bytes()
+    if sketch == "MultiGateway":  # свой список сетей, без него не собрать
+        if not (src / "secrets.h").exists():
+            raise SystemExit("нет LoRaMesh/examples/MultiGateway/secrets.h: скопируйте secrets.h.example и впишите сети Wi-Fi")
+        files["secrets.h"] = (src / "secrets.h").read_bytes()
     h = hashlib.sha256(board.encode())
     for p in sorted((library(name) / "src").iterdir()):
         h.update(p.name.encode() + p.read_bytes())

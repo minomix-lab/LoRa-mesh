@@ -23,6 +23,7 @@ CHECKS = {
     "leaf6-8266": "круг 3: 8", "leaf6-8266-sleep": "круг 3: 8, сон", "gateway": "круг 3: 8",
     "selftest": "П", "find-sensor": "П2", "show-gateway": "М, П2", "show-matrix": "М, П2", "show-leaf": "П2", "show-leaf-demo": "П2", "show-node3": "П2",
     "show-node4": "П2", "show-gateway-near": "запас", "show-gateway7": "запас", "show-leaf-sleep": "запас", "show-leaf6": "запас",
+    "show-multi2": "сложный показ", "show-multi3": "сложный показ", "show-multi4": "сложный показ", "show-gateway-any": "П2",
 }
 
 

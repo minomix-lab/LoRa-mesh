@@ -24,7 +24,8 @@ function emptyRow(body, cols, text) {
 function showGateway(g) {
   const el = $("gateway");
   if (g.online) {
-    el.textContent = "шлюз на связи" + (g.channel ? " (" + g.channel + ")" : "");
+    const n = g.numbers || [];
+    el.textContent = (n.length > 1 ? "шлюзы на связи: " + n.join(", ") : n.length ? "шлюз " + n[0] + " на связи" : "шлюз на связи") + (g.channel ? " (" + g.channel + ")" : "");
     el.className = "badge on";
   } else if (g.last_poll_ago === null) {
     el.textContent = "шлюз ещё не обращался";

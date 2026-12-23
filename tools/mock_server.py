@@ -429,6 +429,7 @@ class MockServer:
         self.next_id = first_id if first_id is not None else random.randint(1, 60000)
         self.seq = random.randint(0, 0xFFFF)
         self.last_poll = None
+        self.gateway_polls = {}  # номер шлюза -> когда спрашивал команды
         self.last_uplink = None
         self.channel = None           # канал последнего обращения шлюза (WIFI или USB)
         # D4: шлюз после перезапуска (restarted=1) не помнит соседей-листов
@@ -678,6 +679,8 @@ class MockServer:
         выдаются снова (D4). Возвращает {"packets": [{"id":..., "data": base64}]}."""
         with self.lock:
             self.last_poll = now
+            if isinstance(gateway, int):
+                self.gateway_polls[gateway] = now
             self.channel = channel
             if restarted:
                 self.restarts[gateway] = now
@@ -763,6 +766,7 @@ class MockServer:
                 "gateway": {
                     "online": ago is not None and ago <= 2 * self.poll,
                     "last_poll_ago": ago, "last_uplink_ago": up, "poll_period": self.poll,
+                    "numbers": sorted(g for g, t in self.gateway_polls.items() if now - t <= 2 * self.poll),
                     "channel": None if self.channel is None else CHANNEL_TEXT[self.channel],
                 },
                 "measurements": list(reversed(self.rows)),
@@ -1154,6 +1158,38 @@ def make_server(host, port, core):
     return server
 
 
+# ---------------------------------------------------------------- поиск сервера
+
+FIND_ASK, FIND_REPLY = b"LoRaMesh?", b"LoRaMesh!"
+
+
+def find_loop(sock):
+    """Плата не знает адреса сервера и спрашивает «LoRaMesh?» у всей сети по
+    UDP (тот же номер порта). Отвечаем - адрес она берёт из ответа."""
+    while True:
+        try:
+            data, addr = sock.recvfrom(64)
+            if data == FIND_ASK:
+                sock.sendto(FIND_REPLY, addr)
+        except ConnectionResetError:  # Windows: прошлый ответ не дошёл
+            continue
+        except OSError:
+            if sock.fileno() == -1:   # сокет закрыт - сервер останавливается
+                return
+            time.sleep(0.1)
+
+
+def start_finder(host, port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind((host, port))
+    except OSError:
+        sock.close()
+        raise
+    threading.Thread(target=find_loop, args=(sock,), daemon=True).start()
+    return sock
+
+
 # ---------------------------------------------------------------- USB
 
 # Запасной канал: шлюз без Wi-Fi пишет в USB-порт строки (UTF-8, конец \n):
@@ -1472,6 +1508,12 @@ def main():
             print(f"  http://{a}:{args.port}")
     else:
         print("Адрес компьютера в сети не найден: посмотрите ipconfig, строка IPv4.")
+    finder = None
+    try:
+        finder = start_finder(args.host, args.port)
+        print("Платы MultiGateway найдут этот сервер сами.")
+    except OSError as e:
+        print(f"Поиск сервера платами не работает: UDP-порт {args.port} занят ({e}).")
     stop = threading.Event()
     if args.serial:
         try:
@@ -1490,6 +1532,8 @@ def main():
         pass
     finally:
         stop.set()
+        if finder:
+            finder.close()
         server.server_close()
         print("Сервер остановлен.")
 

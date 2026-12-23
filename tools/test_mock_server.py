@@ -4,6 +4,7 @@
 import base64
 import json
 import random
+import socket
 import threading
 import unittest
 import urllib.error
@@ -913,6 +914,28 @@ class Garbage(unittest.TestCase):
                 out = ms.handle_serial_line(core, line, T0)
                 self.assertTrue(out is None or out.startswith("@"), line)
             self.check_state(core)
+
+
+class SeveralGatewaysTest(unittest.TestCase):
+    def test_board_finds_server_by_udp(self):
+        sock = ms.start_finder("127.0.0.1", 0)
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as board:
+                board.settimeout(3)
+                board.sendto(b"garbage", sock.getsockname())
+                board.sendto(b"LoRaMesh?", sock.getsockname())
+                data, addr = board.recvfrom(64)
+                self.assertEqual((b"LoRaMesh!", sock.getsockname()), (data, addr))
+        finally:
+            sock.close()
+
+    def test_panel_lists_gateways_that_poll_now(self):
+        core, _ = quiet_server()
+        core.downlink([], T0, gateway=2)
+        core.downlink([], T0 + 50, gateway=4)
+        core.downlink([], T0 + 50, gateway="?")
+        self.assertEqual([2, 4], core.state(T0 + 50)["gateway"]["numbers"])
+        self.assertEqual([4], core.state(T0 + 90)["gateway"]["numbers"])
 
 
 if __name__ == "__main__":
