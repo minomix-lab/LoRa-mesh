@@ -25,7 +25,7 @@ CHECKS = {
     "show-node4": "П2", "show-gateway-near": "запас", "show-gateway7": "запас", "show-leaf-sleep": "запас", "show-leaf6": "запас",
     "show-multi2": "сложный показ", "show-multi3": "сложный показ", "show-multi4": "сложный показ", "show-gateway-any": "П2",
     "far-multi2": "показ далеко", "far-multi3": "показ далеко", "far-multi4": "показ далеко", "far-leaf": "показ далеко", "far-matrix": "показ далеко",
-    "usb-gateway": "показ по USB", "usb-node3": "показ по USB",
+    "usb-gateway": "показ по USB", "usb-node3": "показ по USB", "noise": "шум",
 }
 
 

@@ -28,7 +28,7 @@ CAPTIONS = {
     "show-leaf-sleep": r"листа", "show-leaf6": r"ESP8266",
     "show-multi2": r"платы 2\b", "show-multi3": r"платы 3\b", "show-multi4": r"платы 4\b", "show-gateway-any": r"шлюза",
     "far-multi2": r"платы 2\b", "far-multi3": r"платы 3\b", "far-multi4": r"платы 4\b", "far-leaf": r"листа", "far-matrix": r"матрицы",
-    "usb-gateway": r"шлюза", "usb-node3": r"узла 3",
+    "usb-gateway": r"шлюза", "usb-node3": r"узла 3", "noise": r"платы",
     "node4-8266": r"ESP8266", "leaf6-8266": r"ESP8266", "leaf6-8266-sleep": r"ESP8266",
 }
 BLOCK = re.compile(r"^([^\n`]+):\n```text\n(.*?)^```$", re.M | re.S)
