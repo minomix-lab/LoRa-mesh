@@ -731,8 +731,9 @@ class MockServer:
     def hold_for_restart(self, cmd, gateway, now):
         """Придержать команду листу: шлюз недавно (меньше t_хран назад)
         перезапустился и ещё не приносил пакетов этого листа."""
-        if cmd.get("after_restart", gateway) != gateway:
-            return True  # пропала в ящике того шлюза - и выдаётся снова только ему
+        owner = cmd.get("after_restart", gateway)
+        if owner != gateway and now - self.restarts.get(owner, 0) < self.retry:
+            return True  # пропала в ящике того шлюза - t_хран ждёт его, потом выдаётся любому
         since = self.restarts.get(gateway)
         device = cmd["device"]
         return (since is not None and now - since < self.retry and device in self.leaves

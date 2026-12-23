@@ -929,6 +929,17 @@ class SeveralGatewaysTest(unittest.TestCase):
         finally:
             sock.close()
 
+    def test_command_goes_to_another_gateway_when_restarted_one_vanishes(self):
+        core, _ = quiet_server()
+        cid = core.queue_command(9, "status", T0)
+        self.assertEqual(1, len(core.downlink([], T0, gateway=3)["packets"]))
+        core.downlink([], T0 + 5, gateway=2)
+        core.restarts[3] = T0 + 10  # шлюз 3 перезапустился, но команду забрать не успел
+        core.commands[cid].update(handed=None, after_restart=3)
+        self.assertEqual([], core.downlink([], T0 + 20, gateway=2)["packets"])
+        got = core.downlink([], T0 + 11 + core.retry, gateway=2)["packets"]
+        self.assertEqual([cid], [p["id"] for p in got])
+
     def test_panel_lists_gateways_that_poll_now(self):
         core, _ = quiet_server()
         core.downlink([], T0, gateway=2)
