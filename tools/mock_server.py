@@ -765,7 +765,7 @@ class MockServer:
         # Каждой выдаче - новый номер пакета, номер команды прежний:
         # устройство узнает повтор по номеру команды и не выполнит её дважды.
         self.seq = (self.seq + 1) & 0xFFFF
-        ttl = max(1, min(255, round(self.retry / 60)))  # срок хранения в ящике, минуты
+        ttl = max(5, min(255, round(self.retry / 60)))  # срок хранения в ящике, минуты
         return encode_command(self.net, ROLE_GATEWAY, self.server_device, self.seq, self.hops,
                               cmd["device"], cmd["id"], ttl, cmd["code"], cmd["value"])
 

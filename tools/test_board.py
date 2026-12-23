@@ -34,7 +34,7 @@ class BoardTest(unittest.TestCase):
     def test_every_firmware_has_a_check_and_fits_the_board(self):
         self.assertEqual(set(board.CHECKS), set(flash.VARIANTS))
         names = [n for n, _ in board.firmwares(flash.ESP8266)]
-        self.assertEqual(names, ["node4-8266", "leaf6-8266", "leaf6-8266-sleep", "show-node4", "show-leaf6", "show-multi4"])
+        self.assertEqual(names, ["node4-8266", "leaf6-8266", "leaf6-8266-sleep", "show-node4", "show-leaf6", "show-multi4", "far-multi4"])
         self.assertFalse(set(names) & {n for n, _ in board.firmwares(flash.S3)})
 
     def test_show_firmware_uses_a_copy_of_the_library(self):

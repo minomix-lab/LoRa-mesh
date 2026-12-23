@@ -56,6 +56,17 @@ VARIANTS = {
     "show-multi3": ("MultiGateway", S3, {"DEVICE_ID": "3"}, "СЛОЖНЫЙ ПОКАЗ: LilyGo, плата 3, узел или шлюз"),
     "show-multi4": ("MultiGateway", ESP8266, {"DEVICE_ID": "4"}, "СЛОЖНЫЙ ПОКАЗ: ESP8266, плата 4, узел или шлюз"),
     "show-gateway-any": ("MultiGateway", S3, {"DEVICE_ID": "2", "EMULATE": "false", "LEAF_FAR": "true"}, "ПОКАЗ: LilyGo, шлюз 2 для любой сети Wi-Fi, лист слышит только через узлы"),
+    # То же, что show-multi..., но «дальность» (SF10, 14 дБм): имя не с show-, поэтому библиотека
+    # без правок. Пакет в эфире вшестеро дольше - условные замеры вдвое реже. Все платы - только far-.
+    "far-multi2": ("MultiGateway", S3, {"DEVICE_ID": "2", "SEND_PERIOD_S": "60"}, "ДАЛЕКО: LilyGo, плата 2, узел или шлюз"),
+    "far-multi3": ("MultiGateway", S3, {"DEVICE_ID": "3", "SEND_PERIOD_S": "60"}, "ДАЛЕКО: LilyGo, плата 3, узел или шлюз"),
+    "far-multi4": ("MultiGateway", ESP8266, {"DEVICE_ID": "4", "SEND_PERIOD_S": "60"}, "ДАЛЕКО: ESP8266, плата 4, узел или шлюз"),
+    "far-leaf": ("StandLeaf", S3, {"DEVICE_ID": "1", "REAL_SLEEP": "false", "SOIL_PIN": "-1"}, "ДАЛЕКО: LilyGo, лист 1 с датчиком BME280"),
+    "far-matrix": ("MatrixNode", S3, {}, "ДАЛЕКО: LilyGo с матрицей, узел 5"),
+    # Устойчивый режим: шлюз говорит с сервером только по кабелю, узлы только передают чужое.
+    # Радио то же, что у far-...; к ним подходят node4-8266, far-leaf и far-matrix.
+    "usb-gateway": ("Gateway", S3, {"DEVICE_ID": "2", "LEAF_FAR": "false"}, "УСТОЙЧИВЫЙ: LilyGo, шлюз 2, только USB-кабель, без Wi-Fi"),
+    "usb-node3": ("Node", S3, {"DEVICE_ID": "3", "SIMULATE_FAR": "false"}, "УСТОЙЧИВЫЙ: LilyGo, узел 3, без Wi-Fi и своих замеров"),
 }
 LIB_LOCK = threading.Lock()
 
@@ -118,7 +129,7 @@ def prepare(name):
     files = {p.name: p.read_bytes() for p in sorted(src.iterdir()) if p.is_file() and p.name != "secrets.h"}
     main = sketch + ".ino"
     files[main] = set_constants(files[main].decode("utf-8"), values).encode("utf-8")
-    if sketch == "Gateway" and secrets_file():
+    if sketch == "Gateway" and name != "usb-gateway" and secrets_file():  # без secrets.h - только USB
         files["secrets.h"] = secrets_file().read_bytes()
     if sketch == "MultiGateway":  # свой список сетей, без него не собрать
         if not (src / "secrets.h").exists():
