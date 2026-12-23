@@ -46,10 +46,34 @@ void drawTask(void*) {
   }
 }
 
+// Сколько плат переслали последнюю команду по дороге сюда: счётчик прыжков
+// начинается с H_нач, каждая переславшая плата уменьшает его на 1.
+unsigned relays = 0;
+
+// Вызывается до разбора пакета, поэтому к onCommand число уже готово.
+bool countRelays(const uint8_t* data, size_t len, int16_t, void*) {
+  Header h;
+  if (decodeHeader(data, len, h) && h.type == PacketType::Command) {
+    const unsigned first = mesh.config().initialHops;
+    relays = h.hops < first ? first - h.hops : 0;
+  }
+  return true;
+}
+
+// К тексту с сервера - число пересылок, если помещается. Ответ серверу не меняется.
+void addRelays() {
+  char tail[40];
+  const size_t used = strlen(panel.state.text);
+  const size_t n = snprintf(tail, sizeof tail, " (пересылок: %u)", relays);
+  if (used + n <= matrix::MaxText) memcpy(panel.state.text + used, tail, n + 1);
+}
+
 bool onCommand(const Command& c, CommandReply& reply, void*) {
   if (c.target != DEVICE_ID) return false;
   if (!matrix::apply(panel.state, c, reply, millis(), display.diagnostics())) return false;
   if (reply.status == CommandStatus::Done) {
+    if (c.code == matrix::Text) addRelays();
+    Serial.printf("команда %u: пересылок по дороге %u\n", unsigned(c.id), relays);
     snprintf(panel.source, sizeof panel.source, "LoRa #%u", unsigned(c.id));
     xQueueOverwrite(frames, &panel);
   }
@@ -121,6 +145,7 @@ void setup() {
     return;
   }
   mesh.onCommand(onCommand);
+  mesh.setRxFilter(countRelays);
   radioReady = mesh.begin();
   if (!radioReady) {
     panel.error = mesh.radioError();

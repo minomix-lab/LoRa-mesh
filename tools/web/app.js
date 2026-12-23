@@ -47,6 +47,7 @@ function showCommands(list) {
     cell(tr, c.text);
     let state = c.state_text;
     if (c.note) state += " - " + c.note;
+    if (c.route) state += ", " + c.route;
     if (c.reply) state += " (ответ: " + c.reply + ")";
     cell(tr, state, "st-" + c.state);
     cell(tr, c.tries + " раз");

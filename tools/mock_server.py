@@ -605,11 +605,16 @@ class MockServer:
             reply = matrix_reply(code, r["data"]) or ("неизвестный формат: " + reply)
         if reply:
             text += f", {'состояние' if report else 'данные'}: {reply}"
+        # Счётчик прыжков начинается с H_нач, каждая переславшая плата вычитает 1.
+        relays = max(0, self.hops - h["hops"])
+        route = "ответ напрямую" if relays == 0 else f"пересылок ответа: {relays}"
+        text += f"; {route}"
         if cmd is None:
             text += " (сервер такую не отправлял)"
         elif cmd["state"] in (WAITING, SENT):
             if reply:
                 cmd["reply"] = reply
+            cmd["route"] = route
             if r["status"] == STATUS_BUSY:
                 cmd["note"] = "устройство занято, повтор по расписанию"
             else:
@@ -783,7 +788,7 @@ class MockServer:
                 commands.append({
                     "id": cmd["id"], "device": cmd["device"], "text": cmd["text"], "code": cmd["code"],
                     "state": cmd["state"], "state_text": state_text, "tries": cmd["tries"],
-                    "note": cmd["note"], "reply": cmd["reply"], "created": stamp(cmd["created"]),
+                    "note": cmd["note"], "reply": cmd["reply"], "route": cmd.get("route", ""), "created": stamp(cmd["created"]),
                 })
             return {
                 "gateway": {
