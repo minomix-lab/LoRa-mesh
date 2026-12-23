@@ -104,6 +104,18 @@ RxResult Forwarder::onReceive(const uint8_t* buf, size_t len, int16_t rssi, Head
     }
     const DedupTable::Result r = dedup_.mark(device, seq, h.type, now);
 
+    // Услышали результат команды - она дошла, повторять её соседу незачем.
+    CommandResult done;
+    Header tmp;
+    if (h.type == PacketType::CommandResult && decodeCommandResult(buf, len, tmp, done)) {
+        for (Entry& e : queue_) {
+            Command c;
+            if (e.used && e.sent && e.type == static_cast<uint8_t>(PacketType::Command) &&
+                decodeCommand(e.data, e.len, tmp, c) && c.id == done.commandId && c.target == h.device)
+                e.used = false;
+        }
+    }
+
     if (!r.isNew) {
         ++stats_.duplicates;
         // Копия с меньшим счётчиком прыжков - сосед передал наш пакет дальше.

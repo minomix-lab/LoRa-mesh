@@ -139,6 +139,30 @@ void test_repeats_are_limited() {
     TEST_ASSERT_EQUAL(0, c.node[0]->forwarder().queued());
 }
 
+// Шлюз услышал результат, а эха команды - нет: команда дошла, повторов нет.
+void test_result_stops_repeats() {
+    Chain c(2, 3, 0, 1);
+    c.send();
+    c.run(700);  // команда ушла и принята, матрица отвечает
+    TEST_ASSERT_EQUAL(1, c.executed);
+    Header h;
+    h.net = 1;
+    h.type = PacketType::CommandResult;
+    h.role = Role::Node;
+    h.device = 11;
+    h.seq = 999;
+    h.hops = 1;  // сам результат шлюз дальше не передаёт
+    CommandResult r;
+    r.commandId = 7;
+    uint8_t buf[kMaxPacket];
+    const size_t n = encodeCommandResult(h, r, buf, sizeof buf);
+    TEST_ASSERT_EQUAL(1, c.node[0]->forwarder().queued());  // ждёт эха
+    c.medium.cut(0, 1);
+    c.node[0]->forwarder().onReceive(buf, n, -60);
+    c.run(20000);
+    TEST_ASSERT_EQUAL(0, c.node[0]->forwarder().stats().hopRetries);
+}
+
 // Эфир портит половину приёмов: команда выполнена один раз, хотя пришла не раз.
 void test_command_runs_once() {
     for (uint32_t seed = 1; seed <= 20; ++seed) {
@@ -176,6 +200,7 @@ int main(int argc, char** argv) {
     FakeMedium::airScale = 6;
     RUN_TEST(test_no_loss_no_repeats);
     RUN_TEST(test_repeats_are_limited);
+    RUN_TEST(test_result_stops_repeats);
     RUN_TEST(test_command_runs_once);
     RUN_TEST(test_better_delivery_on_bad_links);
     return UNITY_END();
