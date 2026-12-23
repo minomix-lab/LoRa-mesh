@@ -152,6 +152,9 @@ struct Config {
     uint8_t initialHops = 4;   // H_нач
     uint8_t sendAttempts = 3;  // N_попыт
     uint8_t cadAttempts = 5;   // N_CAD
+    // Повтор на участке: команду и её результат узел передаёт ещё до стольких
+    // раз, пока не услышит, что сосед передал их дальше (0 - выключено).
+    uint8_t hopRetries = 0;
     // Размеры таблиц - постоянные: память выделяется при сборке.
     // N_пам >= 1,6 × (устройств в сети) × t_пам / T_отпр: 256 хватает на 50
     // устройств с отправкой раз в 5 мин и на 5 устройств раз в 30 с. 3 КБ.
@@ -241,6 +244,7 @@ inline void applyRange(Config& c, bool longRange = kLongRange) {
     c.txPowerDbm = longRange ? 14 : -9;
     c.spreadingFactor = longRange ? 10 : 7;
     c.ackWaitMs = longRange ? 2000 : 400;
+    c.hopRetries = longRange ? 3 : 0;
 }
 
 }  // namespace loramesh

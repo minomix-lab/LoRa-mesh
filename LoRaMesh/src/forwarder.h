@@ -39,6 +39,7 @@ enum class RxResult : uint8_t {
 enum class ForwardEvent : uint8_t {
     Forwarded,        // чужой пакет передан дальше
     OwnSent,          // свой пакет передан
+    Repeated,         // повтор на участке: сосед не передал пакет дальше
     Cancelled,        // передача отменена: соседи уже передали K_отм раз
     ChannelBusy,      // канал занят, попробуем после паузы
     CadGaveUp,        // канал занят N_CAD раз подряд, передача отложена надолго
@@ -67,6 +68,7 @@ public:
         uint32_t expired = 0;
         uint32_t queueFull = 0;
         uint32_t txErrors = 0;
+        uint32_t hopRetries = 0;  // повторов на участке
     };
 
     using Listener = void (*)(ForwardEvent e, const Header& h, void* ctx);
@@ -91,6 +93,10 @@ public:
     // он уже передан или его не было.
     bool cancelOwn(uint16_t device, uint16_t seq, PacketType type);
 
+    // Этот пакет передать дальше только один раз, без повторов на участке:
+    // он уже дошёл (команда - мне, результат - шлюзу), подтверждать его некому.
+    void sendOnce(const Header& h);
+
     // Вызывать как можно чаще: передаёт из очереди то, чему пора.
     // true - в этот раз что-то передано.
     bool loop();
@@ -110,6 +116,8 @@ private:
         bool used;
         bool own;
         uint8_t cadTries;
+        uint8_t retriesLeft;  // повторов на участке (hopRetries)
+        bool sent;            // уже передан, ждём, что сосед передаст дальше
         uint16_t device, seq;
         uint8_t type;
         uint32_t dueMs;    // когда передать
@@ -121,6 +129,7 @@ private:
     }
     bool parse(const uint8_t* buf, size_t len, Header& h) const;
     int freeSlot() const;
+    uint8_t retriesFor(const Header& h) const;
     int pick(uint32_t nowMs) const;
     uint32_t pauseFor(int16_t rssi);
     uint32_t randomBetween(uint32_t lo, uint32_t hi);

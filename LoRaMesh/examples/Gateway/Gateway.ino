@@ -138,6 +138,9 @@ void onForward(ForwardEvent e, const Header& h, void*) {
             Serial.printf("передал дальше %u:%u (осталось прыжков %u)\n", h.device, h.seq, h.hops);
             led.blink(2);
             break;
+        case ForwardEvent::Repeated:
+            Serial.printf("сосед не передал %u:%u дальше - повторяю\n", h.device, h.seq);
+            break;
         case ForwardEvent::OwnSent:
             Serial.printf("передал в эфир %u:%u (вид %u)\n", h.device, h.seq,
                           static_cast<unsigned>(h.type));

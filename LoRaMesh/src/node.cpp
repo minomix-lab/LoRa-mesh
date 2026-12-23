@@ -178,6 +178,7 @@ void Node::handleCommand(const uint8_t* data, size_t len) {
     Header h;
     Command c;
     if (!decodeCommand(data, len, h, c)) return;
+    if (c.target == cfg_.deviceId) fwd_.sendOnce(h);  // дошла: дальше - один раз, соседу в ответ
     if (commandFor(c, cfg_.deviceId)) executeOwn(c);
     if (c.target == cfg_.deviceId) return;
     const uint32_t detailId = static_cast<uint32_t>(c.id) << 16;
@@ -200,7 +201,9 @@ void Node::handleCommand(const uint8_t* data, size_t len) {
 void Node::handleResult(const uint8_t* data, size_t len) {
     Header h;
     CommandResult r;
-    if (!decodeCommandResult(data, len, h, r) || h.role != Role::Leaf) return;
+    if (!decodeCommandResult(data, len, h, r)) return;
+    if (role_ == Role::Gateway) fwd_.sendOnce(h);  // результат дошёл до шлюза
+    if (h.role != Role::Leaf) return;
     if (mailbox_.remove(h.device, r.commandId))
         notify(NodeEvent::MailDone, h.device | (static_cast<uint32_t>(r.commandId) << 16));
 }
