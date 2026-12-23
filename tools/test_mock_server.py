@@ -916,6 +916,28 @@ class Garbage(unittest.TestCase):
             self.check_state(core)
 
 
+class ReplacedCommandTest(unittest.TestCase):
+    def test_new_setting_replaces_old_one(self):
+        core, _ = quiet_server()
+        old = core.queue_command(1, "period", T0, value=60)
+        other = [core.queue_command(1, "measure", T0, value=60), core.queue_command(2, "period", T0, value=60),
+                 core.queue_command(1, "sensor", T0, code=1, on=False), core.queue_command(1, "status", T0)]
+        off = core.queue_command(1, "sensor", T0, code=2, on=False)
+        core.downlink([], T0, gateway=2)
+        new = core.queue_command(1, "period", T0 + 1, value=30)
+        on = core.queue_command(1, "sensor", T0 + 1, code=2, on=True)
+        core.queue_command(1, "status", T0 + 1)
+        for cid in (old, off):
+            self.assertEqual(ms.CANCELLED, core.commands[cid]["state"])
+        for cid in other + [new, on]:
+            self.assertNotEqual(ms.CANCELLED, core.commands[cid]["state"])
+        ids = set()
+        for k in range(3):
+            ids |= {p["id"] for p in core.downlink([], T0 + core.retry + 1 + k, gateway=2)["packets"]}
+        self.assertFalse(ids & {old, off})
+        self.assertLessEqual({new, on}, ids)
+
+
 class SeveralGatewaysTest(unittest.TestCase):
     def test_board_finds_server_by_udp(self):
         sock = ms.start_finder("127.0.0.1", 0)

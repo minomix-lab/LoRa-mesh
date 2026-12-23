@@ -647,6 +647,15 @@ class MockServer:
             raise ValueError(f"неизвестная команда {kind}")
         with self.lock:
             cmd_id = self.take_id()
+            # Настройка с тем же смыслом заменяет старую: иначе повтор старой
+            # команды пришёл бы позже новой и вернул прежнее значение.
+            if kind in ("period", "measure", "sensor"):
+                same = payload[:-1] if kind == "sensor" else b""
+                for old in self.commands.values():
+                    if (old["state"] in (WAITING, SENT) and old["device"] == device and old["code"] == ccode
+                            and (kind != "sensor" or old["value"][:-1] == same)):
+                        old.update(state=CANCELLED, finished=now, note=f"заменена командой {cmd_id}")
+                        self.say(f"команда {old['id']} заменена командой {cmd_id}", now)
             self.commands[cmd_id] = {
                 "id": cmd_id, "device": device, "code": ccode, "value": payload,
                 "text": desc, "state": WAITING, "created": now, "handed": None,
