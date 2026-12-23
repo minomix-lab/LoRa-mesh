@@ -453,6 +453,31 @@ class Commands(unittest.TestCase):
         self.assertEqual([5], [p["id"] for p in core.downlink([], T0 + 70, gateway=1)["packets"]])
         self.assertNotIn("шлюз 2 перезапустился", "\n".join(lines))
 
+    def test_command_goes_through_gateway_that_hears_leaf(self):
+        # Моделирование, зерно 3: команду забирал шлюз, спросивший первым, а до
+        # листа от него было 6 прыжков - она терялась по дороге каждые t_хран.
+        def packet(core, seq, t, gateway):
+            core.uplink({**uplink_body(data_packet(50, seq, int(t), 60, [(1, [2300])])), "gateway": gateway}, t)
+
+        core, _ = quiet_server(retry=1800)
+        core.downlink([], T0, gateway=1)
+        core.downlink([], T0, gateway=2)
+        packet(core, 1, T0, 2)
+        packet(core, 1, T0 + 1, 1)  # тот же пакет через дальний шлюз - повтор, выбор не меняет
+        core.queue_command(50, "status", T0 + 10)
+        self.assertEqual([], core.downlink([], T0 + 30, gateway=1)["packets"])
+        self.assertEqual([5], [p["id"] for p in core.downlink([], T0 + 31, gateway=2)["packets"]])
+        # Шлюз 2 перезапустился, а лист теперь слышно через шлюз 1 - команда ему.
+        self.assertEqual([], core.downlink([], T0 + 60, gateway=2, restarted=True)["packets"])
+        packet(core, 2, T0 + 70, 1)
+        self.assertEqual([], core.downlink([], T0 + 80, gateway=2)["packets"])
+        self.assertEqual([5], [p["id"] for p in core.downlink([], T0 + 81, gateway=1)["packets"]])
+        packet(core, 2, T0 + 85, 2)  # тот же пакет услышал и шлюз 2
+        # Шлюз 1 выключили: через 2 минуты команды забирает оставшийся.
+        core.queue_command(50, "poll", T0 + 90)
+        self.assertEqual([], core.downlink([], T0 + 200, gateway=2)["packets"])
+        self.assertEqual([6], [p["id"] for p in core.downlink([], T0 + 201, gateway=2)["packets"]])
+
     def test_at_most_four_per_poll(self):
         # Проверка кода (R): шлюз берёт из ответа не больше 4 пакетов, лишние
         # выбрасывал, а заглушка считала их выданными и повторяла через 30 мин.
@@ -961,6 +986,21 @@ class SeveralGatewaysTest(unittest.TestCase):
         self.assertEqual([], core.downlink([], T0 + 20, gateway=2)["packets"])
         got = core.downlink([], T0 + 11 + core.retry, gateway=2)["packets"]
         self.assertEqual([cid], [p["id"] for p in got])
+
+    def test_command_follows_device_to_the_gateway_that_hears_it_now(self):
+        """У шлюза 2 пропал Wi-Fi: как только пакет узла 3 принёс шлюз 4, команда идёт через 4."""
+        core, _ = quiet_server()
+        core.via[3] = 2
+        core.downlink([], T0, gateway=2)
+        cid = core.queue_command(3, "status", T0 + 1)
+        self.assertEqual([], core.downlink([], T0 + 2, gateway=4)["packets"])
+        core.via[3] = 4
+        self.assertEqual([cid], [p["id"] for p in core.downlink([], T0 + 30, gateway=4)["packets"]])
+        cid = core.queue_command(9, "status", T0 + 31)  # устройство ещё никто не слышал - любому
+        self.assertEqual([cid], [p["id"] for p in core.downlink([], T0 + 32, gateway=2)["packets"]])
+        core.via[3] = 2                                  # шлюз 2 замолчал насовсем
+        cid = core.queue_command(3, "poll", T0 + 33)
+        self.assertEqual([cid], [p["id"] for p in core.downlink([], T0 + 33 + ms.SILENT_GATEWAY, gateway=4)["packets"]])
 
     def test_panel_lists_gateways_that_poll_now(self):
         core, _ = quiet_server()

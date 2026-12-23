@@ -47,6 +47,7 @@ constexpr uint16_t kCodes[] = {1, 2};
 constexpr uint8_t kWidths[] = {2, 2};
 constexpr uint16_t kUserCommand = 64;      // команда разработчика: лист её считает
 constexpr uint32_t kRetryMs = 30 * 60000;  // t_хран: сервер повторяет команду без результата
+constexpr uint32_t kSilentGatewayMs = 2 * 60000;  // шлюз столько не спрашивал - он не работает
 constexpr uint32_t kHourMs = 3600000UL;
 
 uint32_t g_rng = 1;
@@ -85,7 +86,9 @@ struct SimCommand {
 
 // Заглушка сервера: принимает пакеты, отсеивает повторы по (устройство,
 // номер пакета), выдаёт команды не больше 4 за опрос, повторяет через
-// t_хран и сразу - при отметке «шлюз перезапустился» (D4).
+// t_хран и сразу - при отметке «шлюз перезапустился» (D4). Команду отдаёт
+// шлюзу, через который устройство было слышно последним: до других может
+// быть больше H_нач прыжков (зерно 3: 23 команды без результата из 276).
 class SimServer : public IServerLink {
 public:
     explicit SimServer(Sim& sim) : sim_(sim) {}
@@ -99,7 +102,10 @@ public:
 
 private:
     Sim& sim_;
+    bool otherGateway(uint16_t device, uint32_t now) const;
     uint16_t seq_ = 1;
+    std::map<uint16_t, int> via_;         // устройство -> шлюз, принёсший его последний пакет
+    std::map<int, uint32_t> lastPollMs_;  // шлюз -> когда он последний раз спрашивал
 };
 
 struct Device {
@@ -182,6 +188,16 @@ struct Sim {
         }
     }
 
+    void addDevice(int index, Kind kind) {
+        Device d;
+        d.kind = kind;
+        d.index = index;
+        d.id = static_cast<uint16_t>(100 + index);
+        d.cfg.deviceId = d.id;
+        d.cfg.keepWithoutGateway = prm.keep;
+        dev.push_back(d);
+    }
+
     // --- Сеть: случайные места, связь по расстоянию ---
     bool build() {
         const int n = prm.devices;
@@ -222,15 +238,8 @@ struct Sim {
                 ok = heard;
             }
             if (!ok) continue;
-            for (int i = 0; i < n; ++i) {
-                Device d;
-                d.kind = i < gateways ? Kind::Gateway : i < gateways + nodes ? Kind::Node : Kind::Leaf;
-                d.index = i;
-                d.id = static_cast<uint16_t>(100 + i);
-                d.cfg.deviceId = d.id;
-                d.cfg.keepWithoutGateway = prm.keep;
-                dev.push_back(d);
-            }
+            for (int i = 0; i < n; ++i)
+                addDevice(i, i < gateways ? Kind::Gateway : i < gateways + nodes ? Kind::Node : Kind::Leaf);
             for (int a = 0; a < n; ++a)
                 for (int b = a + 1; b < n; ++b)
                     if (near(a, b)) {
@@ -548,6 +557,7 @@ int SimServer::postUplink(const char* json, size_t) {
         Header h;
         if (n <= 0 || !decodeHeader(buf, static_cast<size_t>(n), h)) continue;
         if (!sim_.seenPackets.insert((static_cast<uint32_t>(h.device) << 16) | h.seq).second) continue;
+        via_[h.device] = currentGateway;
         if (h.type == PacketType::Data) {
             DataSummary ds;
             struct Ctx { Sim* sim; uint16_t dev; } ctx{&sim_, h.device};
@@ -568,13 +578,23 @@ int SimServer::postUplink(const char* json, size_t) {
     return 200;
 }
 
+// Устройство слышно через другой шлюз, и тот шлюз работает: команда - ему.
+bool SimServer::otherGateway(uint16_t device, uint32_t now) const {
+    const auto v = via_.find(device);
+    if (v == via_.end() || v->second == currentGateway) return false;
+    const auto p = lastPollMs_.find(v->second);
+    return p != lastPollMs_.end() && now - p->second < kSilentGatewayMs;
+}
+
 int SimServer::getDownlink(const char* path, char* out, size_t cap, size_t& outLen) {
     if (sim_.outage()) return -1;
     const bool restarted = strstr(path, "restarted=1") != nullptr;
     const uint32_t now = sim_.t.ms;
+    lastPollMs_[currentGateway] = now;
     size_t pos = static_cast<size_t>(snprintf(out, cap, "{\"packets\":["));
     int given = 0;
     for (Device& d : sim_.dev) {
+        if (otherGateway(d.id, now)) continue;
         for (SimCommand& c : d.commands) {
             if (given >= 4) break;
             if (c.done) continue;
@@ -661,6 +681,29 @@ void test_short_simulation() {
     }
 }
 
+// Два шлюза, лист рядом со вторым, а от первого - дальше, чем доходит
+// пакет (H_нач = 4 прыжка): команды должны доходить через второй.
+//   шлюз 0 - узлы 2, 3, 4, 5, 6 - лист 7,  шлюз 1 - узел 6
+// Раньше сервер отдавал команду тому шлюзу, который спросил первым, и она
+// каждые t_хран снова терялась по дороге от дальнего.
+void test_command_goes_through_near_gateway() {
+    Params p;
+    p.hours = 3;
+    p.harsh = false;
+    p.devices = 8;
+    Sim sim(p);
+    for (int i = 0; i < p.devices; ++i) sim.addDevice(i, i < 2 ? Kind::Gateway : i < 7 ? Kind::Node : Kind::Leaf);
+    sim.medium.link(0, 2);
+    for (int i = 2; i < 7; ++i) sim.medium.link(i, i + 1);
+    sim.medium.link(1, 6);
+    sim.start();
+    sim.run();
+    sim.check();
+    TEST_ASSERT_EQUAL(2, sim.tot.cmdIssued);
+    TEST_ASSERT_EQUAL(2, sim.tot.cmdDone);
+    TEST_ASSERT_EQUAL(0, sim.tot.cmdTwice);
+}
+
 int main(int argc, char** argv) {
     UNITY_BEGIN();
     if (argc > 1 && strcmp(argv[1], "full") == 0) {
@@ -684,6 +727,7 @@ int main(int argc, char** argv) {
         check::total()++;
         simulate(p, true);
     } else {
+        RUN_TEST(test_command_goes_through_near_gateway);
         RUN_TEST(test_short_simulation);
     }
     return UNITY_END();

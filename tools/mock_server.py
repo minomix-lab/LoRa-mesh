@@ -397,6 +397,8 @@ def stamp(t):
 
 # ---------------------------------------------------------------- состояние сервера
 
+SILENT_GATEWAY = 120  # с: шлюз столько не спрашивал команды - считаем, что он выключен
+
 WAITING, SENT, DONE, REJECTED, CANCELLED = "waiting", "sent", "done", "rejected", "cancelled"
 STATE_TEXT = {
     WAITING: "ждёт", SENT: "отправлена шлюзом", DONE: "выполнена",
@@ -429,7 +431,6 @@ class MockServer:
         self.next_id = first_id if first_id is not None else random.randint(1, 60000)
         self.seq = random.randint(0, 0xFFFF)
         self.last_poll = None
-        self.gateway_polls = {}  # номер шлюза -> когда спрашивал команды
         self.last_uplink = None
         self.channel = None           # канал последнего обращения шлюза (WIFI или USB)
         # D4: шлюз после перезапуска (restarted=1) не помнит соседей-листов
@@ -438,6 +439,11 @@ class MockServer:
         self.restarts = {}            # шлюз -> когда перезапустился
         self.heard = {}               # шлюз -> устройства, чьи пакеты он принёс после перезапуска
         self.leaves = set()           # устройства, приславшие пакет с ролью «лист»
+        # Шлюзов несколько: команда идёт через тот, который принёс последний
+        # новый пакет устройства. До других может быть дальше H_нач прыжков, и
+        # команда каждый раз терялась бы по дороге.
+        self.via = {}                 # устройство -> шлюз
+        self.polls = {}               # шлюз -> когда он последний раз спрашивал команды
         self.stats = {"packets": 0, "duplicates": 0, "bad": 0, "sample_duplicates": 0}
 
     def say(self, text, now):
@@ -512,6 +518,7 @@ class MockServer:
             self.say(f"устройство {h['device']}, пакет {h['seq']}: не разобран ({e})", now)
             return "bad"
         self.seen[key] = now
+        self.via[h["device"]] = gateway
         self.range_log.append({
             "t": received, "device": h["device"], "leaf": h["role"] == ROLE_LEAF, "seq": h["seq"],
             "gateway": gateway, "via": max(0, self.hops - h["hops"]),
@@ -688,8 +695,7 @@ class MockServer:
         выдаются снова (D4). Возвращает {"packets": [{"id":..., "data": base64}]}."""
         with self.lock:
             self.last_poll = now
-            if isinstance(gateway, int):
-                self.gateway_polls[gateway] = now
+            self.polls[gateway] = now
             self.channel = channel
             if restarted:
                 self.restarts[gateway] = now
@@ -722,11 +728,12 @@ class MockServer:
                     continue
                 if cmd["handed"] is not None and now - cmd["handed"] < self.retry:
                     continue
-                if self.hold_for_restart(cmd, gateway, now):
+                if self.hold(cmd, gateway, now):
                     continue
                 packets.append({"id": cmd["id"], "data": base64.b64encode(self.build(cmd)).decode()})
-                if cmd.pop("after_restart", None) is not None:
-                    self.say(f"шлюз {gateway} перезапустился - повторяю команду {cmd['id']} "
+                lost_in = cmd.pop("after_restart", None)
+                if lost_in is not None:
+                    self.say(f"шлюз {lost_in} перезапустился - повторяю команду {cmd['id']} "
                              f"(попытка {cmd['tries'] + 1})", now)
                     cmd["state"] = WAITING
                 elif cmd["handed"] is not None:
@@ -737,11 +744,16 @@ class MockServer:
                 cmd["tries"] += 1
             return {"packets": packets}
 
-    def hold_for_restart(self, cmd, gateway, now):
-        """Придержать команду листу: шлюз недавно (меньше t_хран назад)
+    def hold(self, cmd, gateway, now):
+        """Не отдавать команду этому шлюзу: устройство слышно через другой
+        работающий шлюз, или этот недавно (меньше t_хран назад)
         перезапустился и ещё не приносил пакетов этого листа."""
         owner = cmd.get("after_restart", gateway)
-        if owner != gateway and now - self.restarts.get(owner, 0) < self.retry:
+        via = self.via.get(cmd["device"])
+        if via is not None and now - self.polls.get(via, -math.inf) < SILENT_GATEWAY:
+            if via != gateway:
+                return True
+        elif owner != gateway and now - self.restarts.get(owner, 0) < self.retry:
             return True  # пропала в ящике того шлюза - t_хран ждёт его, потом выдаётся любому
         since = self.restarts.get(gateway)
         device = cmd["device"]
@@ -776,7 +788,7 @@ class MockServer:
                 "gateway": {
                     "online": ago is not None and ago <= 2 * self.poll,
                     "last_poll_ago": ago, "last_uplink_ago": up, "poll_period": self.poll,
-                    "numbers": sorted(g for g, t in self.gateway_polls.items() if now - t <= 2 * self.poll),
+                    "numbers": sorted(g for g, t in self.polls.items() if isinstance(g, int) and now - t <= 2 * self.poll),
                     "channel": None if self.channel is None else CHANNEL_TEXT[self.channel],
                 },
                 "measurements": list(reversed(self.rows)),
