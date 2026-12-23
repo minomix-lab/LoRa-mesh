@@ -44,6 +44,8 @@ const uint32_t POLL_PERIOD_MS = 5000;
 const uint16_t CMD_WIFI = 70;
 const uint16_t SERVER_PORT = 8080;
 const uint32_t WIFI_TRY_MS = 15000;     // ждать одну сеть, потом следующая
+const uint32_t WIFI_ABSENT_MS = 6000;   // такой сети рядом нет - дольше не ждать
+const uint32_t WIFI_PAUSE_MS = 300;     // между отключением и новой сетью
 const uint32_t SERVER_SILENT_MS = 15000;  // сервер молчит - искать заново
 const uint32_t PROBE_MS = 40;           // пауза между вопросами «LoRaMesh?»
 const size_t NETS = sizeof(WIFI_NETS) / sizeof(WIFI_NETS[0]);
@@ -87,6 +89,7 @@ WiFiUDP udp;
 
 size_t net = 0;               // какую сеть пробуем
 uint32_t tryStartMs = 0;
+bool beginPending = false;    // отключились, пора подключаться к новой сети
 bool wasWifi = false;
 uint32_t lastAnswerMs = 0;    // когда сервер отвечал последний раз
 uint32_t lastProbeMs = 0;
@@ -109,7 +112,11 @@ void tryNet(size_t i) {
     serverKnown = false;
     tryStartMs = millis();
     Serial.printf("Wi-Fi: пробую сеть «%s»\n", WIFI_NETS[net].ssid);
-    WiFi.begin(WIFI_NETS[net].ssid, WIFI_NETS[net].password);
+    // Пока плата подключается к прошлой сети, ядро ESP32 не даёт её сменить
+    // («sta is connecting»): сначала отключиться, подключаться чуть позже.
+    WiFi.setAutoReconnect(false);  // HttpLink::begin() включит обратно
+    WiFi.disconnect();
+    beginPending = true;
 }
 
 void setWifi(bool on) {
@@ -121,7 +128,9 @@ void setWifi(bool on) {
     } else {
         serverKnown = false;
         wasWifi = false;
+        beginPending = false;
         udp.stop();
+        WiFi.setAutoReconnect(false);
         WiFi.disconnect();
     }
 }
@@ -160,6 +169,11 @@ void probe() {
 
 void wifiLoop() {
     if (!wifiOn) return;
+    if (beginPending) {
+        if (millis() - tryStartMs < WIFI_PAUSE_MS) return;
+        beginPending = false;
+        WiFi.begin(WIFI_NETS[net].ssid, WIFI_NETS[net].password);
+    }
     const bool up = WiFi.status() == WL_CONNECTED;
     if (up != wasWifi) {
         wasWifi = up;
@@ -176,7 +190,9 @@ void wifiLoop() {
         }
     }
     if (!up) {
-        if (millis() - tryStartMs >= WIFI_TRY_MS) tryNet(net + 1);
+        const uint32_t t = millis() - tryStartMs;
+        const bool absent = WiFi.status() == WL_NO_SSID_AVAIL && t >= WIFI_ABSENT_MS;
+        if (absent || t >= WIFI_TRY_MS) tryNet(net + 1);
         return;
     }
     if (!serverKnown || millis() - lastAnswerMs >= SERVER_SILENT_MS) probe();
