@@ -29,6 +29,7 @@ import binascii
 import bisect
 import json
 import math
+import queue
 import random
 import re
 import socket
@@ -1418,6 +1419,34 @@ def console_command(core, line, now):
     return "не понял команду, наберите help"
 
 
+class Console:
+    """Печать в окно отдельным потоком. Выделение мышью останавливает окно
+    Windows, и print ждёт. Без этого вместе с окном стояли бы чтение порта
+    платы (а с ним и сама плата) и ответы сервера."""
+
+    def __init__(self, out):
+        self.out = out
+        self.lines = queue.Queue()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while (text := self.lines.get()) is not None:
+            self.out.write(text)
+            self.out.flush()
+
+    def write(self, text):
+        self.lines.put(text)
+        return len(text)
+
+    def flush(self):
+        pass  # ждать окно нельзя, печатает поток
+
+    def close(self):
+        self.lines.put(None)
+        self.thread.join(2)
+
+
 class LogCopy:
     """Вывод в консоль и та же строка в файл. У строк без времени в файле
     время добавляется: по нему logs_to_check.py вырезает кусок проверки."""
@@ -1519,7 +1548,8 @@ def main():
     logs = Path(__file__).resolve().parent.parent / "logs"
     logs.mkdir(exist_ok=True)
     log_path = logs / f"сервер {time.strftime('%Y-%m-%d %H-%M-%S')}.log"
-    sys.stdout = LogCopy(sys.stdout, open(log_path, "w", encoding="utf-8"))
+    console = Console(sys.stdout)
+    sys.stdout = LogCopy(console, open(log_path, "w", encoding="utf-8"))
     print(f"Заглушка сервера LoRaMesh, порт {args.port}")
     print(f"Запись: logs\\{log_path.name}")
     print(f"Панель в браузере на этом компьютере: http://localhost:{args.port}/")
@@ -1558,6 +1588,7 @@ def main():
             finder.close()
         server.server_close()
         print("Сервер остановлен.")
+        console.close()
 
 
 if __name__ == "__main__":

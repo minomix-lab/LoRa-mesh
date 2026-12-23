@@ -333,6 +333,12 @@ void printStats() {
 }
 
 void setup() {
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+    // Порт открыт, но программа на компьютере его не читает: обычная печать
+    // ждала бы до 2 с на строку, и радио теряло бы пакеты. Лучше потерять печать.
+    Serial.setTxBufferSize(4096);
+    Serial.setTxTimeoutMs(0);
+#endif
     Serial.begin(115200);
     while (!Serial && millis() < 3000) {
     }

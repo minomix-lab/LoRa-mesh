@@ -6,6 +6,7 @@ import json
 import random
 import socket
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -939,6 +940,29 @@ class Garbage(unittest.TestCase):
                 out = ms.handle_serial_line(core, line, T0)
                 self.assertTrue(out is None or out.startswith("@"), line)
             self.check_state(core)
+
+
+class ConsoleTest(unittest.TestCase):
+    def test_stopped_window_does_not_stop_the_program(self):
+        go, got = threading.Event(), []
+
+        class Window:  # выделен текст: печать ждёт, пока выделение не снимут
+            def write(self, text):
+                go.wait(5)
+                got.append(text)
+
+            def flush(self):
+                pass
+
+        console = ms.Console(Window())
+        start = time.monotonic()
+        for i in range(1000):
+            console.write(f"{i}\n")
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual([], got)
+        go.set()
+        console.close()
+        self.assertEqual("".join(f"{i}\n" for i in range(1000)), "".join(got))
 
 
 class ReplacedCommandTest(unittest.TestCase):
