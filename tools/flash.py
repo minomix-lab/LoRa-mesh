@@ -46,6 +46,11 @@ VARIANTS = {
     "show-leaf-demo": ("Leaf", S3, {"DEVICE_ID": "1", "REAL_SLEEP": "false", "TABLE_SEND_S": "30", "SIMULATE_SENSOR_FAILURE": "false"}, "ПОКАЗ: LilyGo, лист 1 без датчика, замеры условные"),
     "show-node3": ("StandNode", S3, {"DEVICE_ID": "3", "SIMULATE_FAR": "false", "LIGHT_PIN": "-1", "AIR_SENSOR": "false"}, "ПОКАЗ: LilyGo, узел 3"),
     "show-node4": ("Node", ESP8266, {"DEVICE_ID": "4", "SIMULATE_FAR": "false"}, "ПОКАЗ: ESP8266, узел 4"),
+    # Запас на показ: то, о чём могут попросить на месте.
+    "show-gateway-near": ("Gateway", S3, {"DEVICE_ID": "2", "LEAF_FAR": "false"}, "ЗАПАС: LilyGo, шлюз 2, лист слышит напрямую"),
+    "show-gateway7": ("Gateway", S3, {"DEVICE_ID": "7", "LEAF_FAR": "false"}, "ЗАПАС: LilyGo, второй шлюз, номер 7"),
+    "show-leaf-sleep": ("StandLeaf", S3, {"DEVICE_ID": "1", "REAL_SLEEP": "true", "SOIL_PIN": "-1", "SHOW_SCREEN": "false"}, "ЗАПАС: LilyGo, лист 1, настоящий сон, экран погашен"),
+    "show-leaf6": ("Leaf", ESP8266, {"DEVICE_ID": "6", "REAL_SLEEP": "false", "TABLE_SEND_S": "30"}, "ЗАПАС: ESP8266, новый лист 6, замеры условные"),
 }
 LIB_LOCK = threading.Lock()
 
