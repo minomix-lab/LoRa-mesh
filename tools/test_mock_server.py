@@ -474,10 +474,10 @@ class Commands(unittest.TestCase):
         self.assertEqual([], core.downlink([], T0 + 80, gateway=2)["packets"])
         self.assertEqual([5], [p["id"] for p in core.downlink([], T0 + 81, gateway=1)["packets"]])
         packet(core, 2, T0 + 85, 2)  # тот же пакет услышал и шлюз 2
-        # Шлюз 1 выключили: через 2 минуты команды забирает оставшийся.
+        # Шлюз 1 выключили: через SILENT_GATEWAY команды забирает оставшийся.
         core.queue_command(50, "poll", T0 + 90)
-        self.assertEqual([], core.downlink([], T0 + 200, gateway=2)["packets"])
-        self.assertEqual([6], [p["id"] for p in core.downlink([], T0 + 201, gateway=2)["packets"]])
+        self.assertEqual([], core.downlink([], T0 + 80 + ms.SILENT_GATEWAY, gateway=2)["packets"])
+        self.assertEqual([6], [p["id"] for p in core.downlink([], T0 + 81 + ms.SILENT_GATEWAY, gateway=2)["packets"]])
 
     def test_at_most_four_per_poll(self):
         # Проверка кода (R): шлюз берёт из ответа не больше 4 пакетов, лишние
