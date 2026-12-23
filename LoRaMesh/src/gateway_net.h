@@ -49,12 +49,12 @@ private:
     mutable bool wasUp_ = false;
 };
 
-// Строки по USB (монитор порта): заглушка сервера, запущенная с ключом
-// --serial, отвечает на них. Протокол - tools/README.md:
+// Строки по USB (монитор порта): программа-сервер на компьютере, запущенная с ключом
+// --serial, отвечает на них. Протокол:
 //   @HELLO <шлюз>        -> @OK 200 <unix>
 //   @UP <JSON>           -> @OK <код> <unix>
 //   @POLL <адрес>        -> @DOWN <код> <unix> <JSON>
-// Остальные строки платы - обычная печать, заглушка показывает их как есть.
+// Остальные строки платы - обычная печать.
 class SerialLink : public IServerLink {
 public:
     explicit SerialLink(Stream& port) : port_(port) {}
@@ -67,7 +67,7 @@ public:
     uint32_t serverUnixTime() override;
     const char* name() const override { return "USB"; }
 
-    // Отвечает ли заглушка (был ответ на последний запрос).
+    // Отвечает ли программа на компьютере (был ответ на последний запрос).
     bool answering() const { return answering_; }
 
     static constexpr uint16_t kTimeoutMs = 1500;

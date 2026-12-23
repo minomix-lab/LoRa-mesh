@@ -85,7 +85,8 @@ void loop() {
 | Пример | Что это |
 |---|---|
 | `RadioPing` | две платы слышат друг друга |
-| `Leaf`, `Node`, `Gateway` | лист, узел, шлюз |
+| `SimpleLeaf`, `SimpleNode`, `SimpleGateway` | самые короткие программы листа, узла и шлюза; с них удобно начинать |
+| `Leaf`, `Node`, `Gateway` | то же с экраном, командами и подробной печатью |
 | `MultiGateway` | узел, который сам становится шлюзом, когда у него есть Wi-Fi и сервер |
 | `StandLeaf`, `StandNode` | то же с датчиками BME280 или BMP280 |
 | `MatrixNode` | узел с матрицей WS2812B |
@@ -102,4 +103,4 @@ void loop() {
 ## Чужой код
 Радио - [RadioLib](https://github.com/jgromes/RadioLib), JSON - [ArduinoJson](https://arduinojson.org), обе под лицензией MIT. Авторы заимствованных фрагментов указаны в самих файлах.
 
-Подробная документация - в папке `docs/Для разработчиков` проекта.
+Подробная документация - [описание применения, руководство программиста, алгоритмы](https://github.com/minomix-lab/LoRa-mesh/tree/main/docs/manual).
