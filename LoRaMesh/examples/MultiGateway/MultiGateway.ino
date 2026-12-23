@@ -46,6 +46,8 @@ const uint16_t SERVER_PORT = 8080;
 const uint32_t WIFI_TRY_MS = 15000;     // ждать одну сеть, потом следующая
 const uint32_t WIFI_ABSENT_MS = 6000;   // такой сети рядом нет - дольше не ждать
 const uint32_t WIFI_PAUSE_MS = 300;     // между отключением и новой сетью
+const uint32_t NET_USELESS_MS = 60000;  // сеть есть, а сервера в ней нет - пробовать следующую
+const uint32_t BUTTON_HOLD_MS = 300;    // короче - не нажатие, а помеха при открытии порта
 const uint32_t SERVER_SILENT_MS = 15000;  // сервер молчит - искать заново
 const uint32_t PROBE_MS = 40;           // пауза между вопросами «LoRaMesh?»
 const size_t NETS = sizeof(WIFI_NETS) / sizeof(WIFI_NETS[0]);
@@ -98,7 +100,7 @@ bool wifiChange = false;      // команда 70 ждёт, пока уйдёт
 bool wifiWanted = true;
 uint32_t wifiChangeMs = 0;
 
-bool lastButton = HIGH;
+bool buttonDone = true;       // это нажатие уже сработало (и кнопка, зажатая при включении)
 uint32_t lastButtonMs = 0, lastStatsMs = 0, lastScreenMs = 0, lastOwnMs = 0;
 uint16_t lastDevice = 0, lastSeq = 0;
 int16_t lastRssi = 0;
@@ -193,6 +195,10 @@ void wifiLoop() {
         const uint32_t t = millis() - tryStartMs;
         const bool absent = WiFi.status() == WL_NO_SSID_AVAIL && t >= WIFI_ABSENT_MS;
         if (absent || t >= WIFI_TRY_MS) tryNet(net + 1);
+        return;
+    }
+    if (millis() - lastAnswerMs >= NET_USELESS_MS) {
+        tryNet(net + 1);
         return;
     }
     if (!serverKnown || millis() - lastAnswerMs >= SERVER_SILENT_MS) probe();
@@ -384,10 +390,12 @@ void loop() {
         setWifi(wifiWanted);
     }
     const bool button = digitalRead(kPinsDefault.button);
-    if (button != lastButton && now - lastButtonMs >= 50) {
+    if (button == HIGH) {
         lastButtonMs = now;
-        lastButton = button;
-        if (button == LOW) setWifi(!wifiOn);
+        buttonDone = false;
+    } else if (!buttonDone && now - lastButtonMs >= BUTTON_HOLD_MS) {
+        buttonDone = true;
+        setWifi(!wifiOn);
     }
     if (EMULATE && now - lastOwnMs >= SEND_PERIOD_S * 1000) {
         lastOwnMs = now;
