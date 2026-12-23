@@ -4,7 +4,9 @@
 import base64
 import json
 import random
+import socket
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -451,6 +453,31 @@ class Commands(unittest.TestCase):
         core.uplink(uplink_body(data_packet(50, 2, int(T0) + 60, 60, [(1, [2300])])), T0 + 60)
         self.assertEqual([5], [p["id"] for p in core.downlink([], T0 + 70, gateway=1)["packets"]])
         self.assertNotIn("шлюз 2 перезапустился", "\n".join(lines))
+
+    def test_command_goes_through_gateway_that_hears_leaf(self):
+        # Моделирование, зерно 3: команду забирал шлюз, спросивший первым, а до
+        # листа от него было 6 прыжков - она терялась по дороге каждые t_хран.
+        def packet(core, seq, t, gateway):
+            core.uplink({**uplink_body(data_packet(50, seq, int(t), 60, [(1, [2300])])), "gateway": gateway}, t)
+
+        core, _ = quiet_server(retry=1800)
+        core.downlink([], T0, gateway=1)
+        core.downlink([], T0, gateway=2)
+        packet(core, 1, T0, 2)
+        packet(core, 1, T0 + 1, 1)  # тот же пакет через дальний шлюз - повтор, выбор не меняет
+        core.queue_command(50, "status", T0 + 10)
+        self.assertEqual([], core.downlink([], T0 + 30, gateway=1)["packets"])
+        self.assertEqual([5], [p["id"] for p in core.downlink([], T0 + 31, gateway=2)["packets"]])
+        # Шлюз 2 перезапустился, а лист теперь слышно через шлюз 1 - команда ему.
+        self.assertEqual([], core.downlink([], T0 + 60, gateway=2, restarted=True)["packets"])
+        packet(core, 2, T0 + 70, 1)
+        self.assertEqual([], core.downlink([], T0 + 80, gateway=2)["packets"])
+        self.assertEqual([5], [p["id"] for p in core.downlink([], T0 + 81, gateway=1)["packets"]])
+        packet(core, 2, T0 + 85, 2)  # тот же пакет услышал и шлюз 2
+        # Шлюз 1 выключили: через 2 минуты команды забирает оставшийся.
+        core.queue_command(50, "poll", T0 + 90)
+        self.assertEqual([], core.downlink([], T0 + 200, gateway=2)["packets"])
+        self.assertEqual([6], [p["id"] for p in core.downlink([], T0 + 201, gateway=2)["packets"]])
 
     def test_at_most_four_per_poll(self):
         # Проверка кода (R): шлюз берёт из ответа не больше 4 пакетов, лишние
@@ -913,6 +940,99 @@ class Garbage(unittest.TestCase):
                 out = ms.handle_serial_line(core, line, T0)
                 self.assertTrue(out is None or out.startswith("@"), line)
             self.check_state(core)
+
+
+class ConsoleTest(unittest.TestCase):
+    def test_stopped_window_does_not_stop_the_program(self):
+        go, got = threading.Event(), []
+
+        class Window:  # выделен текст: печать ждёт, пока выделение не снимут
+            def write(self, text):
+                go.wait(5)
+                got.append(text)
+
+            def flush(self):
+                pass
+
+        console = ms.Console(Window())
+        start = time.monotonic()
+        for i in range(1000):
+            console.write(f"{i}\n")
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual([], got)
+        go.set()
+        console.close()
+        self.assertEqual("".join(f"{i}\n" for i in range(1000)), "".join(got))
+
+
+class ReplacedCommandTest(unittest.TestCase):
+    def test_new_setting_replaces_old_one(self):
+        core, _ = quiet_server()
+        old = core.queue_command(1, "period", T0, value=60)
+        other = [core.queue_command(1, "measure", T0, value=60), core.queue_command(2, "period", T0, value=60),
+                 core.queue_command(1, "sensor", T0, code=1, on=False), core.queue_command(1, "status", T0)]
+        off = core.queue_command(1, "sensor", T0, code=2, on=False)
+        core.downlink([], T0, gateway=2)
+        new = core.queue_command(1, "period", T0 + 1, value=30)
+        on = core.queue_command(1, "sensor", T0 + 1, code=2, on=True)
+        core.queue_command(1, "status", T0 + 1)
+        for cid in (old, off):
+            self.assertEqual(ms.CANCELLED, core.commands[cid]["state"])
+        for cid in other + [new, on]:
+            self.assertNotEqual(ms.CANCELLED, core.commands[cid]["state"])
+        ids = set()
+        for k in range(3):
+            ids |= {p["id"] for p in core.downlink([], T0 + core.retry + 1 + k, gateway=2)["packets"]}
+        self.assertFalse(ids & {old, off})
+        self.assertLessEqual({new, on}, ids)
+
+
+class SeveralGatewaysTest(unittest.TestCase):
+    def test_board_finds_server_by_udp(self):
+        sock = ms.start_finder("127.0.0.1", 0)
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as board:
+                board.settimeout(3)
+                board.sendto(b"garbage", sock.getsockname())
+                board.sendto(b"LoRaMesh?", sock.getsockname())
+                data, addr = board.recvfrom(64)
+                self.assertEqual((b"LoRaMesh!", sock.getsockname()), (data, addr))
+        finally:
+            sock.close()
+
+    def test_command_goes_to_another_gateway_when_restarted_one_vanishes(self):
+        core, _ = quiet_server()
+        cid = core.queue_command(9, "status", T0)
+        self.assertEqual(1, len(core.downlink([], T0, gateway=3)["packets"]))
+        core.downlink([], T0 + 5, gateway=2)
+        core.restarts[3] = T0 + 10  # шлюз 3 перезапустился, но команду забрать не успел
+        core.commands[cid].update(handed=None, after_restart=3)
+        self.assertEqual([], core.downlink([], T0 + 20, gateway=2)["packets"])
+        got = core.downlink([], T0 + 11 + core.retry, gateway=2)["packets"]
+        self.assertEqual([cid], [p["id"] for p in got])
+
+    def test_command_follows_device_to_the_gateway_that_hears_it_now(self):
+        """У шлюза 2 пропал Wi-Fi: как только пакет узла 3 принёс шлюз 4, команда идёт через 4."""
+        core, _ = quiet_server()
+        core.via[3] = 2
+        core.downlink([], T0, gateway=2)
+        cid = core.queue_command(3, "status", T0 + 1)
+        self.assertEqual([], core.downlink([], T0 + 2, gateway=4)["packets"])
+        core.via[3] = 4
+        self.assertEqual([cid], [p["id"] for p in core.downlink([], T0 + 30, gateway=4)["packets"]])
+        cid = core.queue_command(9, "status", T0 + 31)  # устройство ещё никто не слышал - любому
+        self.assertEqual([cid], [p["id"] for p in core.downlink([], T0 + 32, gateway=2)["packets"]])
+        core.via[3] = 2                                  # шлюз 2 замолчал насовсем
+        cid = core.queue_command(3, "poll", T0 + 33)
+        self.assertEqual([cid], [p["id"] for p in core.downlink([], T0 + 33 + ms.SILENT_GATEWAY, gateway=4)["packets"]])
+
+    def test_panel_lists_gateways_that_poll_now(self):
+        core, _ = quiet_server()
+        core.downlink([], T0, gateway=2)
+        core.downlink([], T0 + 50, gateway=4)
+        core.downlink([], T0 + 50, gateway="?")
+        self.assertEqual([2, 4], core.state(T0 + 50)["gateway"]["numbers"])
+        self.assertEqual([4], core.state(T0 + 90)["gateway"]["numbers"])
 
 
 if __name__ == "__main__":

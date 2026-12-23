@@ -29,6 +29,7 @@ import binascii
 import bisect
 import json
 import math
+import queue
 import random
 import re
 import socket
@@ -397,6 +398,8 @@ def stamp(t):
 
 # ---------------------------------------------------------------- состояние сервера
 
+SILENT_GATEWAY = 120  # с: шлюз столько не спрашивал команды - считаем, что он выключен
+
 WAITING, SENT, DONE, REJECTED, CANCELLED = "waiting", "sent", "done", "rejected", "cancelled"
 STATE_TEXT = {
     WAITING: "ждёт", SENT: "отправлена шлюзом", DONE: "выполнена",
@@ -437,6 +440,11 @@ class MockServer:
         self.restarts = {}            # шлюз -> когда перезапустился
         self.heard = {}               # шлюз -> устройства, чьи пакеты он принёс после перезапуска
         self.leaves = set()           # устройства, приславшие пакет с ролью «лист»
+        # Шлюзов несколько: команда идёт через тот, который принёс последний
+        # новый пакет устройства. До других может быть дальше H_нач прыжков, и
+        # команда каждый раз терялась бы по дороге.
+        self.via = {}                 # устройство -> шлюз
+        self.polls = {}               # шлюз -> когда он последний раз спрашивал команды
         self.stats = {"packets": 0, "duplicates": 0, "bad": 0, "sample_duplicates": 0}
 
     def say(self, text, now):
@@ -511,6 +519,7 @@ class MockServer:
             self.say(f"устройство {h['device']}, пакет {h['seq']}: не разобран ({e})", now)
             return "bad"
         self.seen[key] = now
+        self.via[h["device"]] = gateway
         self.range_log.append({
             "t": received, "device": h["device"], "leaf": h["role"] == ROLE_LEAF, "seq": h["seq"],
             "gateway": gateway, "via": max(0, self.hops - h["hops"]),
@@ -646,6 +655,15 @@ class MockServer:
             raise ValueError(f"неизвестная команда {kind}")
         with self.lock:
             cmd_id = self.take_id()
+            # Настройка с тем же смыслом заменяет старую: иначе повтор старой
+            # команды пришёл бы позже новой и вернул прежнее значение.
+            if kind in ("period", "measure", "sensor"):
+                same = payload[:-1] if kind == "sensor" else b""
+                for old in self.commands.values():
+                    if (old["state"] in (WAITING, SENT) and old["device"] == device and old["code"] == ccode
+                            and (kind != "sensor" or old["value"][:-1] == same)):
+                        old.update(state=CANCELLED, finished=now, note=f"заменена командой {cmd_id}")
+                        self.say(f"команда {old['id']} заменена командой {cmd_id}", now)
             self.commands[cmd_id] = {
                 "id": cmd_id, "device": device, "code": ccode, "value": payload,
                 "text": desc, "state": WAITING, "created": now, "handed": None,
@@ -678,6 +696,7 @@ class MockServer:
         выдаются снова (D4). Возвращает {"packets": [{"id":..., "data": base64}]}."""
         with self.lock:
             self.last_poll = now
+            self.polls[gateway] = now
             self.channel = channel
             if restarted:
                 self.restarts[gateway] = now
@@ -710,11 +729,12 @@ class MockServer:
                     continue
                 if cmd["handed"] is not None and now - cmd["handed"] < self.retry:
                     continue
-                if self.hold_for_restart(cmd, gateway, now):
+                if self.hold(cmd, gateway, now):
                     continue
                 packets.append({"id": cmd["id"], "data": base64.b64encode(self.build(cmd)).decode()})
-                if cmd.pop("after_restart", None) is not None:
-                    self.say(f"шлюз {gateway} перезапустился - повторяю команду {cmd['id']} "
+                lost_in = cmd.pop("after_restart", None)
+                if lost_in is not None:
+                    self.say(f"шлюз {lost_in} перезапустился - повторяю команду {cmd['id']} "
                              f"(попытка {cmd['tries'] + 1})", now)
                     cmd["state"] = WAITING
                 elif cmd["handed"] is not None:
@@ -725,11 +745,17 @@ class MockServer:
                 cmd["tries"] += 1
             return {"packets": packets}
 
-    def hold_for_restart(self, cmd, gateway, now):
-        """Придержать команду листу: шлюз недавно (меньше t_хран назад)
+    def hold(self, cmd, gateway, now):
+        """Не отдавать команду этому шлюзу: устройство слышно через другой
+        работающий шлюз, или этот недавно (меньше t_хран назад)
         перезапустился и ещё не приносил пакетов этого листа."""
-        if cmd.get("after_restart", gateway) != gateway:
-            return True  # пропала в ящике того шлюза - и выдаётся снова только ему
+        owner = cmd.get("after_restart", gateway)
+        via = self.via.get(cmd["device"])
+        if via is not None and now - self.polls.get(via, -math.inf) < SILENT_GATEWAY:
+            if via != gateway:
+                return True
+        elif owner != gateway and now - self.restarts.get(owner, 0) < self.retry:
+            return True  # пропала в ящике того шлюза - t_хран ждёт его, потом выдаётся любому
         since = self.restarts.get(gateway)
         device = cmd["device"]
         return (since is not None and now - since < self.retry and device in self.leaves
@@ -763,6 +789,7 @@ class MockServer:
                 "gateway": {
                     "online": ago is not None and ago <= 2 * self.poll,
                     "last_poll_ago": ago, "last_uplink_ago": up, "poll_period": self.poll,
+                    "numbers": sorted(g for g, t in self.polls.items() if isinstance(g, int) and now - t <= 2 * self.poll),
                     "channel": None if self.channel is None else CHANNEL_TEXT[self.channel],
                 },
                 "measurements": list(reversed(self.rows)),
@@ -1154,6 +1181,38 @@ def make_server(host, port, core):
     return server
 
 
+# ---------------------------------------------------------------- поиск сервера
+
+FIND_ASK, FIND_REPLY = b"LoRaMesh?", b"LoRaMesh!"
+
+
+def find_loop(sock):
+    """Плата не знает адреса сервера и спрашивает «LoRaMesh?» у всей сети по
+    UDP (тот же номер порта). Отвечаем - адрес она берёт из ответа."""
+    while True:
+        try:
+            data, addr = sock.recvfrom(64)
+            if data == FIND_ASK:
+                sock.sendto(FIND_REPLY, addr)
+        except ConnectionResetError:  # Windows: прошлый ответ не дошёл
+            continue
+        except OSError:
+            if sock.fileno() == -1:   # сокет закрыт - сервер останавливается
+                return
+            time.sleep(0.1)
+
+
+def start_finder(host, port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind((host, port))
+    except OSError:
+        sock.close()
+        raise
+    threading.Thread(target=find_loop, args=(sock,), daemon=True).start()
+    return sock
+
+
 # ---------------------------------------------------------------- USB
 
 # Запасной канал: шлюз без Wi-Fi пишет в USB-порт строки (UTF-8, конец \n):
@@ -1360,6 +1419,34 @@ def console_command(core, line, now):
     return "не понял команду, наберите help"
 
 
+class Console:
+    """Печать в окно отдельным потоком. Выделение мышью останавливает окно
+    Windows, и print ждёт. Без этого вместе с окном стояли бы чтение порта
+    платы (а с ним и сама плата) и ответы сервера."""
+
+    def __init__(self, out):
+        self.out = out
+        self.lines = queue.Queue()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while (text := self.lines.get()) is not None:
+            self.out.write(text)
+            self.out.flush()
+
+    def write(self, text):
+        self.lines.put(text)
+        return len(text)
+
+    def flush(self):
+        pass  # ждать окно нельзя, печатает поток
+
+    def close(self):
+        self.lines.put(None)
+        self.thread.join(2)
+
+
 class LogCopy:
     """Вывод в консоль и та же строка в файл. У строк без времени в файле
     время добавляется: по нему logs_to_check.py вырезает кусок проверки."""
@@ -1461,7 +1548,8 @@ def main():
     logs = Path(__file__).resolve().parent.parent / "logs"
     logs.mkdir(exist_ok=True)
     log_path = logs / f"сервер {time.strftime('%Y-%m-%d %H-%M-%S')}.log"
-    sys.stdout = LogCopy(sys.stdout, open(log_path, "w", encoding="utf-8"))
+    console = Console(sys.stdout)
+    sys.stdout = LogCopy(console, open(log_path, "w", encoding="utf-8"))
     print(f"Заглушка сервера LoRaMesh, порт {args.port}")
     print(f"Запись: logs\\{log_path.name}")
     print(f"Панель в браузере на этом компьютере: http://localhost:{args.port}/")
@@ -1472,6 +1560,12 @@ def main():
             print(f"  http://{a}:{args.port}")
     else:
         print("Адрес компьютера в сети не найден: посмотрите ipconfig, строка IPv4.")
+    finder = None
+    try:
+        finder = start_finder(args.host, args.port)
+        print("Платы MultiGateway найдут этот сервер сами.")
+    except OSError as e:
+        print(f"Поиск сервера платами не работает: UDP-порт {args.port} занят ({e}).")
     stop = threading.Event()
     if args.serial:
         try:
@@ -1490,8 +1584,11 @@ def main():
         pass
     finally:
         stop.set()
+        if finder:
+            finder.close()
         server.server_close()
         print("Сервер остановлен.")
+        console.close()
 
 
 if __name__ == "__main__":

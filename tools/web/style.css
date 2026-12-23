@@ -129,3 +129,21 @@ summary { cursor: pointer; font-weight: 600; color: #2355af; font-size: 14px; }
   #matrix h2 { font-size: 21px; }
   section { padding: 16px; }
 }
+
+/* Окно в половину экрана: таблицы целиком, без прокрутки вбок. */
+@media (max-width: 850px) {
+  main { max-width: none; }
+  section { padding: 14px 12px; }
+  #matrix .preview { max-width: 420px; margin: 0 auto; padding: 10px; }
+  table { font-size: 13px; }
+  th, td { padding: 5px 5px; }
+  th { white-space: normal; font-size: 12px; }
+  td { min-width: 0; }
+  td, #log { overflow-wrap: break-word; }
+  #commands td:nth-child(3) { min-width: 120px; }
+  #commands td:nth-child(4) { min-width: 210px; }
+}
+@media (max-width: 850px) {
+  /* Длинный список команд не отодвигает замеры на несколько экранов вниз. */
+  section:has(#commands), section:has(#rows) { max-height: 440px; overflow-y: auto; }
+}

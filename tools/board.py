@@ -12,7 +12,7 @@ import time
 from datetime import datetime
 
 import flash
-from mock_server import import_serial, open_error_text
+from mock_server import Console, import_serial, open_error_text
 
 BAUD = 115200
 LOGS = flash.ROOT / "logs"
@@ -23,6 +23,7 @@ CHECKS = {
     "leaf6-8266": "круг 3: 8", "leaf6-8266-sleep": "круг 3: 8, сон", "gateway": "круг 3: 8",
     "selftest": "П", "find-sensor": "П2", "show-gateway": "М, П2", "show-matrix": "М, П2", "show-leaf": "П2", "show-leaf-demo": "П2", "show-node3": "П2",
     "show-node4": "П2", "show-gateway-near": "запас", "show-gateway7": "запас", "show-leaf-sleep": "запас", "show-leaf6": "запас",
+    "show-multi2": "сложный показ", "show-multi3": "сложный показ", "show-multi4": "сложный показ", "show-gateway-any": "П2",
 }
 
 
@@ -59,6 +60,14 @@ def monitor(port, label, serial, key=key_pressed):
     LOGS.mkdir(exist_ok=True)
     path = LOGS / f"{port} {datetime.now():%Y-%m-%d %H-%M-%S} {label}.log"
     print(f"\n--- монитор {port}. Q - выйти в меню. Запись: logs\\{path.name} ---", flush=True)
+    console = Console(sys.stdout)  # выделение мышью останавливает окно, а порт читать надо
+    try:
+        read_port(port, path, serial, key, lambda text: console.write(text))
+    finally:
+        console.close()
+
+
+def read_port(port, path, serial, key, show):
     stamper, last = Stamper(), None
     with open(path, "w", encoding="utf-8") as log:
         while True:
@@ -67,7 +76,7 @@ def monitor(port, label, serial, key=key_pressed):
                     if hasattr(s, "set_buffer_size"):
                         s.set_buffer_size(rx_size=1 << 20)  # выделение мышью может задержать печать
                     if last:
-                        print(f"--- {port} снова на связи ---", flush=True)
+                        show(f"--- {port} снова на связи ---\n")
                     last = None
                     while True:
                         if key() in ("q", "й"):
@@ -76,11 +85,11 @@ def monitor(port, label, serial, key=key_pressed):
                         if text:
                             log.write(text)
                             log.flush()
-                            print(text, end="", flush=True)
+                            show(text)
             except (serial.SerialException, OSError) as e:  # RST, кабель вынут или порт занят
                 problem = open_error_text(port, e)
                 if problem != last:
-                    print(f"\n--- {problem} ---", flush=True)
+                    show(f"\n--- {problem} ---\n")
                     last = problem
             for _ in range(5):
                 if key() in ("q", "й"):
