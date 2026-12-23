@@ -235,6 +235,8 @@ void onForward(ForwardEvent e, const Header& h, void*) {
     } else if (e == ForwardEvent::OwnSent) {
         Serial.printf("передал в эфир %u:%u (вид %u)\n", h.device, h.seq, static_cast<unsigned>(h.type));
         led.blink(2);
+    } else if (e == ForwardEvent::Repeated) {
+        Serial.printf("сосед не передал %u:%u дальше - повторяю\n", h.device, h.seq);
     } else if (e == ForwardEvent::TxError) {
         Serial.printf("ОШИБКА передачи, код %d\n", mesh.radioError());
     }

@@ -122,6 +122,9 @@ void onForward(ForwardEvent e, const Header& h, void*) {
             led.blink(2);
             extLed.blink(3, 80, 80);  // передал дальше - три заметные вспышки
             break;
+        case ForwardEvent::Repeated:
+            Serial.printf("сосед не передал %u:%u дальше - повторяю\n", h.device, h.seq);
+            break;
         case ForwardEvent::OwnSent:
             Serial.printf("отправил свой пакет %u:%u\n", h.device, h.seq);
             led.blink(2);

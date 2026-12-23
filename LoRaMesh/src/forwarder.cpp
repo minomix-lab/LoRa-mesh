@@ -106,6 +106,12 @@ RxResult Forwarder::onReceive(const uint8_t* buf, size_t len, int16_t rssi, Head
 
     if (!r.isNew) {
         ++stats_.duplicates;
+        // Копия с меньшим счётчиком прыжков - сосед передал наш пакет дальше.
+        for (Entry& e : queue_) {
+            if (e.used && e.sent && e.device == device && e.seq == seq &&
+                e.type == static_cast<uint8_t>(h.type) && h.hops < (e.data[6] & 0x0F))  // счётчик прыжков в заголовке
+                e.used = false;
+        }
         // Правило 5: копий от соседей (без первой, которую слышали мы) набралось K_отм.
         if (cfg_.suppressCopies != 0 && r.copies - 1 >= cfg_.suppressCopies) {
             for (Entry& e : queue_) {
@@ -130,6 +136,8 @@ RxResult Forwarder::onReceive(const uint8_t* buf, size_t len, int16_t rssi, Head
     e.used = true;
     e.own = false;
     e.cadTries = 0;
+    e.sent = false;
+    e.retriesLeft = retriesFor(h);
     e.device = device;
     e.seq = seq;
     e.type = static_cast<uint8_t>(h.type);
@@ -161,6 +169,8 @@ bool Forwarder::sendOwn(const uint8_t* buf, size_t len, uint32_t delayMs) {
     e.used = true;
     e.own = true;
     e.cadTries = 0;
+    e.sent = false;
+    e.retriesLeft = retriesFor(h);
     e.device = device;
     e.seq = seq;
     e.type = static_cast<uint8_t>(h.type);
@@ -201,6 +211,10 @@ bool Forwarder::loop() {
 
     const uint32_t air = radio_.airTimeMs(e.len);
     const uint32_t wait = airtime_.waitMs(now, air);
+    if (wait != 0 && e.sent) {  // на повторы доли эфира нет
+        e.used = false;
+        return false;
+    }
     if (wait != 0) {  // доля эфира исчерпана (В-06)
         e.dueMs = now + (wait == Airtime::kNever ? cfg_.dedupMemoryMs : wait);
         ++stats_.airtimeDeferred;
@@ -224,6 +238,7 @@ bool Forwarder::loop() {
     }
 
     const int rc = radio_.send(e.data, e.len);
+    const bool repeat = e.sent;
     e.used = false;
     if (rc < 0) {
         ++stats_.txErrors;
@@ -233,7 +248,19 @@ bool Forwarder::loop() {
     airtime_.record(now, air);
     txEndMs_ = now + air;
     txActive_ = true;
-    if (e.own) {
+    if (e.retriesLeft > 0) {
+        // Ждём, пока сосед выдержит паузу и передаст дальше; не услышали - повтор.
+        --e.retriesLeft;
+        e.used = true;
+        e.sent = true;
+        e.cadTries = 0;
+        e.dueMs = clock_.nowMs() + 2 * air + cfg_.forwardDelayMaxMs +
+                  randomBetween(cfg_.forwardDelayMinMs, cfg_.forwardDelayMaxMs);
+    }
+    if (repeat) {
+        ++stats_.hopRetries;
+        notify(ForwardEvent::Repeated, e);
+    } else if (e.own) {
         ++stats_.ownSent;
         notify(ForwardEvent::OwnSent, e);
     } else {
@@ -241,6 +268,18 @@ bool Forwarder::loop() {
         notify(ForwardEvent::Forwarded, e);
     }
     return true;
+}
+
+uint8_t Forwarder::retriesFor(const Header& h) const {
+    const bool important = h.type == PacketType::Command || h.type == PacketType::CommandResult;
+    return important ? cfg_.hopRetries : 0;
+}
+
+void Forwarder::sendOnce(const Header& h) {
+    for (Entry& e : queue_) {
+        if (e.used && e.device == h.device && e.seq == h.seq && e.type == static_cast<uint8_t>(h.type))
+            e.retriesLeft = 0;
+    }
 }
 
 size_t Forwarder::queued() const {
